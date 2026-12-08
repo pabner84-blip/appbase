@@ -39,6 +39,7 @@
     <button class="nav-item" data-view="pedidos"><span>📋</span> Pedidos</button>
     <button class="nav-item" data-view="compras"><span>🛒</span> Ingresos</button>
     <button class="nav-item" data-view="inventario"><span>📋</span> Inventario</button>
+    <button class="nav-item" data-view="facturas"><span>🧾</span> Facturas</button>
     <div class="nav-pro-group" id="proGroup">
       <button class="nav-item nav-pro-toggle" id="proToggle" type="button">
         <span>👑</span> Modo Pro <span class="pro-arrow">▾</span>
@@ -365,6 +366,24 @@
           <tbody></tbody>
         </table>
       </div>
+    </section>
+
+    <!-- ---------- FACTURAS (solo dueño): compras/ventas con factura, IVA 13 % + IT 3 % mes a mes ---------- -->
+    <section class="view" id="view-facturas">
+      <div class="toolbar">
+        <div class="scan-mode-tabs" style="margin-bottom:0;">
+          <button type="button" class="scan-tab" data-fact-tab="compras">🛒 Compras</button>
+          <button type="button" class="scan-tab active" data-fact-tab="ventas">💰 Ventas</button>
+          <button type="button" class="scan-tab" data-fact-tab="impuestos">🏛️ Impuestos</button>
+        </div>
+        <label class="fact-mes">Periodo <select id="factMes" class="input"></select></label>
+        <button type="button" class="btn btn-secondary" id="btnFactPdf">👁️ Vista previa / PDF</button>
+        <button type="button" class="btn btn-success btn-wa-ventas" id="btnFactPdfWA">📲 Enviar por WhatsApp</button>
+      </div>
+      <div id="factResumen"></div>
+      <div id="factBody"></div>
+      <input type="file" id="factFiles" accept=".pdf,application/pdf" multiple hidden>
+      <input type="file" id="factFilesCompra" accept=".pdf,application/pdf" multiple hidden>
     </section>
 
     <!-- ---------- ESTADO FINANCIERO (solo dueño) ---------- -->
@@ -1038,6 +1057,31 @@
       <div style="display:flex; gap:8px; margin-top:12px;">
         <button class="btn btn-secondary" id="btnOCRBack" style="flex:1;">Cancelar</button>
         <button class="btn btn-primary" id="btnOCRConfirmar" style="flex:2;">✅ Registrar ingresos</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Facturas PDF (compras y ventas) — revisar antes de registrar -->
+<div class="modal modal-lg" id="modalFactRevision">
+  <div class="modal-header">
+    <h3 id="factRevTitulo">📄 Facturas — revisar y registrar</h3>
+    <button class="modal-close" data-close-modal>✕</button>
+  </div>
+  <div class="modal-body">
+    <div id="factRevProgress" style="display:none; margin:12px 0;">
+      <div style="background:var(--border); border-radius:8px; height:8px; overflow:hidden;">
+        <div id="factRevBar" style="width:0%; height:100%; background:var(--primary); transition:width .3s;"></div>
+      </div>
+      <p class="hint" id="factRevStatus" style="margin:8px 0 0; text-align:center;">Leyendo los PDF...</p>
+    </div>
+    <div id="factRevStep2" style="display:none;">
+      <p class="hint" id="factRevResumen" style="margin:0 0 6px;"></p>
+      <p class="hint" id="factRevNotas" style="margin:0 0 8px; display:none;"></p>
+      <div id="factRevLista"></div>
+      <div style="display:flex; gap:8px; margin-top:12px;">
+        <button class="btn btn-secondary" id="btnFactRevCancelar" style="flex:1;">Cancelar</button>
+        <button class="btn btn-primary" id="btnFactRevConfirmar" style="flex:2;">✅ Registrar</button>
       </div>
     </div>
   </div>

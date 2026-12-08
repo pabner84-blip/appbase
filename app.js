@@ -12954,6 +12954,1704 @@ function factoryReset(){
    10. NAVEGACIÓN / VISTAS
    ------------------------------------------------------------------------- */
 
+/* =========================================================================
+   FACTURAS (crédito fiscal)
+   -------------------------------------------------------------------------
+   Pestaña "Facturas" con dos partes:
+     • COMPRAS: montos de compras CON factura (lo que genera tu crédito). Se
+       pueden escribir a mano o subir los PDF de las facturas de compra: de
+       cada PDF solo se toma el importe base de crédito fiscal y la fecha.
+     • VENTAS:  subes las facturas digitales en PDF (varias a la vez). La app
+       lee cada producto, lo separa en Manuales / Eléctricas buscando su
+       código en el catálogo de cada modo y suma el total de cada grupo. Si un
+       producto no tiene código (o no está en ningún catálogo) te pregunta a
+       cuál va, y lo recuerda para la próxima. También se pueden anotar los
+       totales de meses anteriores que no tienen PDF.
+     • IMPUESTOS (Régimen General, mes a mes desde enero 2026):
+         IVA débito  = 13 % de las ventas facturadas
+         IVA crédito = 13 % de las compras con factura
+         IVA a pagar = débito − crédito − saldo a favor anterior (si sobra
+                       crédito pasa como saldo al mes siguiente)
+         IT          = 3 % de las ventas facturadas (se paga siempre)
+       Sin crédito, cada Bs facturado paga 13 % + 3 % = 16 %.
+       El impuesto de un mes se declara y paga el mes siguiente, hasta el día
+       límite configurado (por defecto el 9).
+       No modela la actualización por UFV ni la compensación del IT con IUE.
+   Se guarda en este dispositivo (LocalStorage + IndexedDB) y, si Firebase está
+   conectado, se sincroniza en la colección "stockferre_facturas" para que los
+   demás dispositivos lo vean igual. Cada PDF pasa por una pantalla de REVISIÓN
+   (fecha, monto, productos) antes de guardarse. NOTA: las claves usan "regCompras"/"regVentas" (no
+   "compras") porque persistBlob() vacía cualquier campo llamado "compras".
+   ========================================================================= */
+const FACTURAS_KEY = 'stockferre_facturas_v1';
+const FACT_PORC = 0.03;           // IT: 3 % de las ventas facturadas (no se reduce con crédito)
+const FACT_IVA = 0.13;            // IVA: 13 % (débito en ventas, crédito en compras con factura)
+const FACT_MES_INICIO = '2026-01';
+let factData = null;
+let factTab = 'ventas';           // 'compras' | 'ventas' | 'impuestos'
+let factMes = '';                 // 'YYYY-MM' o 'todos'
+let factProcesando = false;
+
+function factDefault(){ return { regCompras: [], regVentas: [], regVentasMes: [], memoria: {}, saldoInicial: 0, nit: '', diaVence: 9, cfgTs: 0 }; }
+
+function factNormalizar(o){
+  const d = Object.assign(factDefault(), o || {});
+  if(!Array.isArray(d.regCompras)) d.regCompras = [];
+  if(!Array.isArray(d.regVentas)) d.regVentas = [];
+  if(!Array.isArray(d.regVentasMes)) d.regVentasMes = [];
+  if(!d.memoria || typeof d.memoria !== 'object') d.memoria = {};
+  d.saldoInicial = Number(d.saldoInicial) || 0;
+  d.nit = String(d.nit || '');
+  d.cfgTs = Number(d.cfgTs) || 0;
+  d.diaVence = Math.min(28, Math.max(1, parseInt(d.diaVence, 10) || 9));
+  return d;
+}
+
+function factLoad(){
+  if(factData) return factData;
+  let obj = null;
+  try{ const raw = localStorage.getItem(FACTURAS_KEY); if(raw) obj = JSON.parse(raw); }catch(e){}
+  if(!obj && blobCache[FACTURAS_KEY]) obj = blobCache[FACTURAS_KEY];
+  factData = factNormalizar(obj);
+  if(!obj){
+    // LocalStorage lleno o vacío: intenta recuperar la copia de IndexedDB.
+    kvGet(FACTURAS_KEY).then(j => {
+      try{
+        if(!j) return;
+        const o = factNormalizar(JSON.parse(j));
+        if(!factData.regCompras.length && !factData.regVentas.length && !factData.regVentasMes.length &&
+           (o.regCompras.length || o.regVentas.length || o.regVentasMes.length)){
+          factData = o;
+          if(currentView === 'facturas') renderFacturas();
+        }
+      }catch(e){}
+    });
+  }
+  return factData;
+}
+
+function factSave(){ persistBlob(FACTURAS_KEY, factData); }
+
+function factRound(n){ return Math.round((Number(n) || 0) * 100) / 100; }
+function factId(){ return 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+function factMesDe(fecha){ return String(fecha || '').slice(0, 7); }
+function factEnMes(fecha){ return factMes === 'todos' || factMesDe(fecha) === factMes; }
+function factMesLabel(ym){
+  if(ym === 'todos') return 'Todos los meses';
+  const m = /^(\d{4})-(\d{2})$/.exec(ym || '');
+  if(!m) return ym || '';
+  const n = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+  return n[parseInt(m[2], 10) - 1] + ' ' + m[1];
+}
+
+// ---------- Lectura del PDF ----------
+// Reutiliza truperRowsFromItems (agrupa el texto de pdf.js en filas).
+// Formato de la factura digital:
+//   "<CÓDIGO> - <DESCRIPCIÓN>" (puede ocupar varias filas)
+//   "Unidad de Medida: ..."
+//   "<cant> X <precio> - <descuento> <importe>"
+function facturaParseRows(rows){
+  const num = s => parseFloat(String(s).replace(/,/g, ''));
+  const out = { nro: '', autorizacion: '', cliente: '', nit: '', nitEmisor: '', fecha: '', total: 0, items: [] };
+  const reQty = /^(\d[\d,]*(?:\.\d+)?)\s*X\s*(\d[\d,]*\.\d{2})\s*-\s*(\d[\d,]*\.\d{2})\s+(\d[\d,]*\.\d{2})$/i;
+  let iDetalle = -1, iSub = rows.length;
+  rows.forEach((line, i) => {
+    if(iDetalle < 0 && /^DETALLE$/i.test(line)) iDetalle = i;
+    if(iDetalle >= 0 && i > iDetalle && iSub === rows.length && /^SUBTOTAL\b/i.test(line)) iSub = i;
+  });
+  const cab = rows.slice(0, iDetalle >= 0 ? iDetalle : rows.length);
+  cab.forEach((line, i) => {
+    if(!out.nitEmisor && /^NIT$/i.test(line) && /^\d{5,}$/.test(cab[i + 1] || '')) out.nitEmisor = cab[i + 1];
+    if(!out.nro && /^FACTURA\s*N[°º.]?\s*$/i.test(line) && /^\d+$/.test(cab[i + 1] || '')) out.nro = cab[i + 1];
+    const mf = line.match(/FECHA DE EMISI[ÓO]N:?\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+    if(mf && !out.fecha) out.fecha = mf[3] + '-' + mf[2] + '-' + mf[1];
+    const mn = line.match(/^NIT\/CI\/CEX:?\s*(\S+)/i);
+    if(mn && !out.nit) out.nit = mn[1];
+  });
+  const iAut = cab.findIndex(l => /^C[ÓO]D\.?\s*AUTORIZACI[ÓO]N/i.test(l));
+  if(iAut >= 0){
+    const partes = [];
+    for(let k = iAut + 1; k < cab.length && !/[:]/.test(cab[k]) && /^[0-9A-F]+$/i.test(cab[k]); k++) partes.push(cab[k]);
+    out.autorizacion = partes.join('');
+  }
+  const iCli = cab.findIndex(l => /^NOMBRE\/RAZ[ÓO]N SOCIAL:/i.test(l));
+  if(iCli >= 0){
+    const partes = [cab[iCli].replace(/^NOMBRE\/RAZ[ÓO]N SOCIAL:\s*/i, '')];
+    for(let k = iCli + 1; k < cab.length && !/:/.test(cab[k]); k++) partes.push(cab[k]);
+    out.cliente = partes.join(' ').trim();
+  }
+  rows.forEach(line => {
+    const mt = line.match(/^TOTAL\s*Bs\.?:?\s*(\d[\d,]*\.\d{2})$/i);
+    if(mt) out.total = num(mt[1]);
+  });
+  if(iDetalle < 0) return out;
+  let buf = [];
+  for(let i = iDetalle + 1; i < iSub; i++){
+    const line = rows[i];
+    if(/^Unidad de Medida/i.test(line)) continue;
+    const m = line.match(reQty);
+    if(!m){ buf.push(line); continue; }
+    let desc = buf.join(' ').replace(/\s+/g, ' ').trim();
+    buf = [];
+    let codigo = '';
+    // "<código> - <descripción>": el código no tiene espacios y lleva algún número.
+    const mc = desc.match(/^(\S+)\s+-\s+(.+)$/);
+    if(mc && /\d/.test(mc[1])){ codigo = mc[1]; desc = mc[2]; }
+    out.items.push({
+      codigo, descripcion: desc,
+      cantidad: num(m[1]), precio: num(m[2]), descuento: num(m[3]), importe: num(m[4]),
+      modo: null
+    });
+  }
+  return out;
+}
+
+// ---------- Clasificación Manuales / Eléctricas ----------
+function factDbDeModo(modo){
+  if(db && currentModo === modo) return db;
+  return loadModoDB(modo);
+}
+
+function factClaveMemoria(it){
+  if(it.codigo) return 'C:' + normalize(it.codigo);
+  return 'D:' + normalize(it.descripcion).replace(/\s+/g, ' ');
+}
+
+// Devuelve 'manual' | 'electrico' | null (null = hay que preguntar).
+function factClasificar(it){
+  const d = factLoad();
+  if(it.codigo){
+    const variantes = Array.from(new Set([it.codigo, String(it.codigo).replace(/^TR-?/i, '')])).filter(Boolean);
+    let enM = false, enE = false;
+    const dbM = factDbDeModo('manual'), dbE = factDbDeModo('electrico');
+    variantes.forEach(c => {
+      if(findProductoInDB(dbM, c)) enM = true;
+      if(findProductoInDB(dbE, c)) enE = true;
+    });
+    if(enM && !enE) return 'manual';
+    if(enE && !enM) return 'electrico';
+    // En ambos catálogos o en ninguno: se mira si ya se respondió antes.
+  }
+  const mem = d.memoria[factClaveMemoria(it)];
+  return (mem === 'manual' || mem === 'electrico') ? mem : null;
+}
+
+// ---------- Cálculos ----------
+function factPad(n){ return String(n).padStart(2, '0'); }
+
+// Meses desde enero 2026 (o desde el primer dato) hasta el último mes con datos
+// o el mes actual.
+function factMesesRango(){
+  const d = factLoad();
+  const hoy = boliviaDateKey(new Date()).slice(0, 7);
+  let ini = FACT_MES_INICIO, fin = hoy;
+  const ver = m => { if(/^\d{4}-\d{2}$/.test(m || '')){ if(m < ini) ini = m; if(m > fin) fin = m; } };
+  d.regVentas.forEach(v => ver(factMesDe(v.fecha)));
+  d.regCompras.forEach(c => ver(factMesDe(c.fecha)));
+  d.regVentasMes.forEach(x => ver(x.mes));
+  const out = [];
+  let [y, m] = ini.split('-').map(Number);
+  const [fy, fm] = fin.split('-').map(Number);
+  while((y < fy || (y === fy && m <= fm)) && out.length < 120){
+    out.push(y + '-' + factPad(m));
+    m++; if(m > 12){ m = 1; y++; }
+  }
+  return out;
+}
+
+// Una fila por mes con el cálculo de IVA + IT (el saldo a favor se arrastra).
+function factMensual(){
+  const d = factLoad();
+  let saldo = factRound(d.saldoInicial || 0);
+  return factMesesRango().map(mes => {
+    let manual = 0, electrico = 0, pend = 0, compras = 0, nFact = 0;
+    d.regVentas.forEach(v => {
+      if(factMesDe(v.fecha) !== mes) return;
+      nFact++;
+      v.items.forEach(it => {
+        const imp = Number(it.importe) || 0;
+        if(it.modo === 'manual') manual += imp;
+        else if(it.modo === 'electrico') electrico += imp;
+        else pend += imp;
+      });
+    });
+    d.regVentasMes.forEach(x => {
+      if(x.mes !== mes) return;
+      manual += Number(x.manual) || 0;
+      electrico += Number(x.electrico) || 0;
+    });
+    d.regCompras.forEach(c => { if(factMesDe(c.fecha) === mes) compras += Number(c.monto) || 0; });
+    const ventas = manual + electrico + pend;
+    const debito = factRound(ventas * FACT_IVA);
+    const credito = factRound(compras * FACT_IVA);
+    const saldoAnt = saldo;
+    const neto = factRound(debito - credito - saldoAnt);
+    const ivaPagar = neto > 0 ? neto : 0;
+    saldo = neto < 0 ? factRound(-neto) : 0;
+    const it = factRound(ventas * FACT_PORC);
+    return {
+      mes, nFact,
+      manual: factRound(manual), electrico: factRound(electrico), pend: factRound(pend),
+      ventas: factRound(ventas), compras: factRound(compras),
+      debito, credito, saldoAnt, ivaPagar, saldoSig: saldo, it,
+      total: factRound(ivaPagar + it),
+      // Cuánto más podrías facturar este mes sin pagar IVA (sigue pagando IT).
+      margen: factRound(Math.max(0, (credito + saldoAnt - debito) / FACT_IVA))
+    };
+  });
+}
+
+// Fecha límite (ISO) de un periodo: el mes siguiente, en el día configurado (por defecto el 9).
+function factVenceISO(mes){
+  const d = factLoad();
+  const day = d.diaVence || 9;
+  let [y, m] = String(mes).split('-').map(Number);
+  if(!y || !m) return '';
+  m++; if(m > 12){ m = 1; y++; }
+  return y + '-' + factPad(m) + '-' + factPad(day);
+}
+function factVenceTxt(mes){
+  const v = factVenceISO(mes);
+  if(!v) return '';
+  const p = v.split('-');
+  return p[2] + '/' + p[1] + '/' + p[0];
+}
+
+// Periodo que toca pagar ahora: el mes anterior mientras no pase su vencimiento.
+function factProximoPeriodo(){
+  const hoy = boliviaDateKey(new Date());
+  const [y, m] = hoy.split('-').map(Number);
+  const prev = m === 1 ? (y - 1) + '-12' : y + '-' + factPad(m - 1);
+  const cur = y + '-' + factPad(m);
+  const v = factVenceISO(prev);
+  return (v && hoy > v) ? cur : prev;
+}
+
+function factCalc(){
+  const d = factLoad();
+  const filas = factMensual();
+  let fila;
+  if(factMes === 'todos'){
+    const sum = k => factRound(filas.reduce((a, f) => a + f[k], 0));
+    const ult = filas[filas.length - 1] || {};
+    fila = {
+      mes: 'todos', manual: sum('manual'), electrico: sum('electrico'), pend: sum('pend'),
+      ventas: sum('ventas'), compras: sum('compras'), debito: sum('debito'), credito: sum('credito'),
+      saldoAnt: filas[0] ? filas[0].saldoAnt : 0, ivaPagar: sum('ivaPagar'), saldoSig: ult.saldoSig || 0,
+      it: sum('it'), total: sum('total'), margen: ult.margen || 0
+    };
+  }else{
+    fila = filas.find(f => f.mes === factMes) ||
+      { mes: factMes, manual: 0, electrico: 0, pend: 0, ventas: 0, compras: 0, debito: 0, credito: 0, saldoAnt: 0, ivaPagar: 0, saldoSig: 0, it: 0, total: 0, margen: 0 };
+  }
+  return {
+    fila, filas,
+    ventas: d.regVentas.filter(v => factEnMes(v.fecha)),
+    compras: d.regCompras.filter(c => factEnMes(c.fecha)),
+    ventasMes: d.regVentasMes.filter(x => factEnMes(x.mes))
+  };
+}
+
+// ---------- Facturas de COMPRA (PDF): solo importe y fecha ----------
+async function factAsegurarPdfJs(){
+  if(window.__LAZY_LIBS__ && window.__LAZY_LIBS__.pdf) await window.__LAZY_LIBS__.pdf();
+  if(typeof pdfjsLib === 'undefined') throw new Error('No se pudo cargar el lector de PDF (revisa tu internet)');
+}
+
+async function factLeerFilas(file){
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  let rows = [];
+  for(let p = 1; p <= pdf.numPages; p++){
+    const page = await pdf.getPage(p);
+    const tc = await page.getTextContent();
+    rows = rows.concat(truperRowsFromItems(tc.items));
+  }
+  return rows;
+}
+
+// De una factura de compra solo interesa: importe base de crédito fiscal, fecha,
+// número y proveedor. Se busca en el texto completo porque las columnas del
+// encabezado se mezclan en las mismas filas.
+function factCompraParse(rows){
+  const t = rows.join('\n');
+  const num = s => parseFloat(String(s).replace(/,/g, ''));
+  const out = { nro: '', proveedor: '', nitProv: '', nitComprador: '', fecha: '', monto: 0 };
+  let m = t.match(/IMPORTE BASE CR[ÉE]DITO FISCAL\s*Bs\.?\s*(\d[\d,]*\.\d{2})/i);
+  if(!m) m = t.match(/(?:^|\n)\s*TOTAL\s*Bs\.?\s*(\d[\d,]*\.\d{2})/i);
+  if(m) out.monto = num(m[1]);
+  m = t.match(/(?:Fecha(?: de emisi[óo]n)?):?\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+  if(m) out.fecha = m[3] + '-' + m[2] + '-' + m[1];
+  m = t.match(/FACTURA\s*N[°º.]\s*(\d+)/i);
+  if(m) out.nro = m[1];
+  m = t.match(/(?:^|\s)NIT\s+(\d{5,})/i);
+  if(m) out.nitProv = m[1];
+  m = t.match(/NIT\/CI\/CEX:?\s*(\d+)/i);
+  if(m) out.nitComprador = m[1];
+  out.proveedor = String(rows[0] || '').replace(/\s+NIT\s+\d+.*$/i, '').trim();
+  return out;
+}
+
+// ---------- Sincronización con Firebase ----------
+// Los datos de Facturas viven en la colección "stockferre_facturas" del proyecto
+// de Eléctricas (el mismo donde vive el modo invitado), un documento por registro
+// (c_ compra, v_ venta PDF, m_ ventas de un mes) y uno "cfg" con el saldo inicial,
+// el día límite, el NIT y la memoria de clasificación. Los borrados se guardan
+// como documento "deleted" para que un dispositivo con datos viejos no los reviva.
+// Respeta el interruptor "Conectar a Firebase" de la app.
+const FACT_COL = 'stockferre_facturas';
+let factNubeUnsub = null;
+let factNubePrimera = true;
+let factRenderTimer = null;
+
+function factTocar(rec){ rec._ts = Date.now(); return rec; }
+function factNubeCol(){
+  try{
+    const fs = fbFirestoreOrNull('electrico');
+    return fs ? fs.collection(FACT_COL) : null;
+  }catch(e){ return null; }
+}
+function factDocId(kind, id){ return kind + '_' + id; }
+function factLimpio(o){ try{ return JSON.parse(JSON.stringify(o)); }catch(e){ return {}; } }
+function factNubeErr(e){ if(e && e.code !== 'permission-denied') console.error('Facturas/Firebase:', e); }
+
+function factSubirReg(kind, rec){
+  const col = factNubeCol();
+  if(!col || !rec || !rec.id) return;
+  try{ col.doc(factDocId(kind, rec.id)).set(Object.assign(factLimpio(rec), { kind, deleted: false })).catch(factNubeErr); }
+  catch(e){ factNubeErr(e); }
+}
+function factNubeBorrar(kind, id){
+  const col = factNubeCol();
+  if(!col || !id) return;
+  try{ col.doc(factDocId(kind, id)).set({ kind, id, deleted: true, _ts: Date.now() }).catch(factNubeErr); }
+  catch(e){ factNubeErr(e); }
+}
+function factSubirCfg(extra){
+  const d = factLoad();
+  d.cfgTs = Date.now();
+  factSave();
+  const col = factNubeCol();
+  if(!col) return;
+  try{ col.doc('cfg').set(Object.assign({ _ts: d.cfgTs }, factLimpio(extra || {})), { merge: true }).catch(factNubeErr); }
+  catch(e){ factNubeErr(e); }
+}
+
+function factRenderSuave(){
+  if(currentView !== 'facturas') return;
+  clearTimeout(factRenderTimer);
+  factRenderTimer = setTimeout(() => {
+    const a = document.activeElement, root = document.getElementById('view-facturas');
+    if(a && root && root.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.id !== 'factMes'){ factRenderSuave(); return; }
+    renderFacturas();
+  }, 400);
+}
+
+function factNubeIniciar(){
+  if(factNubeUnsub) return;
+  const col = factNubeCol();
+  if(!col) return;
+  factNubePrimera = true;
+  try{
+    factNubeUnsub = col.onSnapshot(snap => {
+      const d = factLoad();
+      let cambio = false;
+      const arrDe = { c: 'regCompras', v: 'regVentas', m: 'regVentasMes' };
+      snap.docChanges().forEach(ch => {
+        if(ch.doc.metadata.hasPendingWrites) return;
+        const id = ch.doc.id, data = ch.doc.data();
+        if(!data) return;
+        if(id === 'cfg'){
+          if((data._ts || 0) >= (d.cfgTs || 0)){
+            if(data.saldoInicial !== undefined) d.saldoInicial = Number(data.saldoInicial) || 0;
+            if(data.diaVence !== undefined) d.diaVence = Math.min(28, Math.max(1, parseInt(data.diaVence, 10) || 9));
+            if(data.nit !== undefined) d.nit = String(data.nit || '');
+            if(data.memoria && typeof data.memoria === 'object') Object.assign(d.memoria, data.memoria);
+            d.cfgTs = data._ts || d.cfgTs || 0;
+            cambio = true;
+          }
+          return;
+        }
+        const nombre = arrDe[data.kind];
+        if(!nombre) return;
+        const rid = id.slice(2), arr = d[nombre];
+        const i = arr.findIndex(x => x && x.id === rid);
+        if(ch.type === 'removed' || data.deleted){
+          if(i !== -1){ arr.splice(i, 1); cambio = true; }
+          return;
+        }
+        const rec = Object.assign({}, data);
+        delete rec.kind; delete rec.deleted;
+        if(i === -1){ arr.push(rec); cambio = true; }
+        else if((rec._ts || 0) >= (arr[i]._ts || 0)){ arr[i] = rec; cambio = true; }
+      });
+      // Primera lectura REAL del servidor: sube lo que este dispositivo tenía y la nube no.
+      if(factNubePrimera && !snap.metadata.fromCache){
+        factNubePrimera = false;
+        const enNube = new Set(snap.docs.map(x => x.id));
+        [['c', 'regCompras'], ['v', 'regVentas'], ['m', 'regVentasMes']].forEach(par => {
+          d[par[1]].forEach(r => { if(r && r.id && !enNube.has(factDocId(par[0], r.id))) factSubirReg(par[0], r); });
+        });
+        if(!enNube.has('cfg') && (d.saldoInicial || d.nit || d.diaVence !== 9 || Object.keys(d.memoria).length)){
+          factSubirCfg({ saldoInicial: d.saldoInicial, diaVence: d.diaVence, nit: d.nit, memoria: d.memoria });
+        }
+      }
+      if(cambio){ factSave(); factRenderSuave(); }
+    }, err => {
+      factNubeErr(err);
+      factNubeUnsub = null;
+    });
+  }catch(e){ factNubeErr(e); factNubeUnsub = null; }
+}
+
+// ---------- Revisión antes de guardar (compras y ventas en PDF) ----------
+let factRev = null;   // { tipo, entradas: [{ ok, estado, msg, file, f }], fallidas: [] }
+
+function factRevAbrir(tipo){
+  factRev = { tipo, entradas: [], fallidas: [] };
+  document.getElementById('factRevTitulo').textContent = tipo === 'compras'
+    ? '📄 Facturas de COMPRA — revisar y registrar'
+    : '📄 Facturas de VENTA — revisar y registrar';
+  document.getElementById('factRevStep2').style.display = 'none';
+  document.getElementById('factRevProgress').style.display = '';
+  document.getElementById('factRevBar').style.width = '5%';
+  document.getElementById('factRevStatus').textContent = 'Leyendo los PDF...';
+  openModal('modalFactRevision');
+}
+
+function factRevProgreso(i, n, nombre){
+  document.getElementById('factRevBar').style.width = (5 + (i / n) * 90) + '%';
+  document.getElementById('factRevStatus').textContent = 'Leyendo factura ' + (i + 1) + ' de ' + n + '…  ' + nombre;
+}
+
+function factRevCerrar(){
+  closeModalById('modalFactRevision');
+  factRev = null;
+}
+
+function factFechaOk(f){ return /^\d{4}-\d{2}-\d{2}$/.test(String(f || '')); }
+function factVentaIgual(a, b){
+  return !!((a.autorizacion && a.autorizacion === b.autorizacion) ||
+    (!a.autorizacion && a.nro && a.nro === b.nro && a.fecha === b.fecha && Math.abs((a.total || 0) - (b.total || 0)) < 0.005));
+}
+function factCompraIgual(a, b){
+  return !!(a.nro && b.nro && a.nro === b.nro && (a.nitProv || '') === (b.nitProv || '') && a.fecha === b.fecha);
+}
+
+function factRevHtmlCompras(){
+  return `<div class="table-wrap" style="max-height:420px; overflow-y:auto;"><table class="table">
+    <thead><tr><th></th><th>Fecha</th><th>Proveedor / N°</th><th style="text-align:right;">Monto (Bs)</th><th style="text-align:right;">Crédito 13 %</th><th>Estado</th></tr></thead>
+    <tbody>${factRev.entradas.map((e, i) => `
+      <tr class="${e.estado !== 'ok' ? 'fact-rev-aviso' : ''}">
+        <td><input type="checkbox" data-rev-chk="${i}" ${e.ok ? 'checked' : ''}></td>
+        <td><input type="date" class="input" data-rev-fecha="${i}" value="${escapeHtml(e.f.fecha)}"></td>
+        <td>${escapeHtml(e.f.proveedor || '—')}<br><small>N° ${escapeHtml(e.f.nro || '?')} · ${escapeHtml(e.file)}</small></td>
+        <td><input type="number" class="input" step="0.01" min="0" data-rev-monto="${i}" value="${e.f.monto}" style="width:115px; text-align:right;"></td>
+        <td style="text-align:right;" data-rev-cred="${i}">${fmtMoney(factRound(e.f.monto * FACT_IVA))}</td>
+        <td><small>${escapeHtml(e.msg)}</small></td>
+      </tr>`).join('')}</tbody></table></div>`;
+}
+
+function factRevHtmlVentas(){
+  return `<div style="max-height:440px; overflow-y:auto;">${factRev.entradas.map((e, i) => `
+    <div class="fact-rev-card ${e.estado === 'dup' ? 'fact-rev-aviso' : ''}">
+      <div class="fact-rev-cab">
+        <label><input type="checkbox" data-rev-chk="${i}" ${e.ok ? 'checked' : ''}> <strong>N° ${escapeHtml(e.f.nro || '?')}</strong></label>
+        <label>📅 <input type="date" class="input" data-rev-fecha="${i}" value="${escapeHtml(e.f.fecha)}" style="width:auto;"></label>
+        <span class="fact-rev-cli">${escapeHtml(e.f.cliente || '')}</span>
+        <strong>${fmtMoney(e.f.total)}</strong>
+      </div>
+      ${e.msg ? `<div class="fact-rev-msg">${escapeHtml(e.msg)}</div>` : ''}
+      <div class="table-wrap" style="box-shadow:none;"><table class="table">
+        <thead><tr><th>Código</th><th>Descripción</th><th style="text-align:right;">Importe</th><th>Grupo</th></tr></thead>
+        <tbody>${e.f.items.map((it, j) => `
+          <tr class="${!it.modo ? 'fact-rev-pend' : ''}">
+            <td>${escapeHtml(it.codigo || '—')}</td>
+            <td>${escapeHtml(it.descripcion)}${it.cantidad !== 1 ? ' <small>(x' + it.cantidad + ')</small>' : ''}</td>
+            <td style="text-align:right;">${fmtMoney(it.importe)}</td>
+            <td><select class="input" data-rev-sel="${i}|${j}">
+              <option value="" ${!it.modo ? 'selected' : ''}>— elegir —</option>
+              <option value="manual" ${it.modo === 'manual' ? 'selected' : ''}>🛠️ Manual</option>
+              <option value="electrico" ${it.modo === 'electrico' ? 'selected' : ''}>⚡ Eléctrica</option>
+            </select></td>
+          </tr>`).join('')}</tbody></table></div>
+    </div>`).join('')}</div>`;
+}
+
+function factRevMostrar(){
+  document.getElementById('factRevProgress').style.display = 'none';
+  document.getElementById('factRevStep2').style.display = '';
+  document.getElementById('factRevLista').innerHTML = factRev.tipo === 'compras' ? factRevHtmlCompras() : factRevHtmlVentas();
+  factRevResumen();
+}
+
+function factRevResumen(){
+  const el = document.getElementById('factRevResumen');
+  if(!el || !factRev) return;
+  const sel = factRev.entradas.filter(e => e.ok);
+  let html = sel.length + ' de ' + factRev.entradas.length + ' seleccionada(s)';
+  if(factRev.tipo === 'compras'){
+    const tot = factRound(sel.reduce((a, e) => a + (Number(e.f.monto) || 0), 0));
+    html += ' · Total <strong>' + fmtMoney(tot) + '</strong> · crédito fiscal (13 %) <strong>' + fmtMoney(factRound(tot * FACT_IVA)) + '</strong>';
+  }else{
+    let m = 0, el2 = 0, p = 0;
+    sel.forEach(e => e.f.items.forEach(it => {
+      const imp = Number(it.importe) || 0;
+      if(it.modo === 'manual') m += imp; else if(it.modo === 'electrico') el2 += imp; else p += imp;
+    }));
+    const tot = factRound(m + el2 + p);
+    html += ' · 🛠️ Manuales <strong>' + fmtMoney(factRound(m)) + '</strong> · ⚡ Eléctricas <strong>' + fmtMoney(factRound(el2)) + '</strong>' +
+      (p > 0 ? ' · ⚠️ Sin clasificar <strong>' + fmtMoney(factRound(p)) + '</strong>' : '') +
+      ' · Total <strong>' + fmtMoney(tot) + '</strong> · IT 3 % <strong>' + fmtMoney(factRound(tot * FACT_PORC)) + '</strong>';
+  }
+  el.innerHTML = html;
+  const notas = document.getElementById('factRevNotas');
+  if(notas){
+    notas.style.display = factRev.fallidas.length ? '' : 'none';
+    notas.textContent = factRev.fallidas.length ? '⚠️ No pude leer: ' + factRev.fallidas.join(', ') : '';
+  }
+}
+
+function factRevOnChange(e){
+  if(!factRev) return;
+  const t = e.target;
+  if(t.dataset.revChk !== undefined){ factRev.entradas[+t.dataset.revChk].ok = t.checked; }
+  else if(t.dataset.revFecha !== undefined){ factRev.entradas[+t.dataset.revFecha].f.fecha = t.value; }
+  else if(t.dataset.revSel !== undefined){
+    const p = t.dataset.revSel.split('|'), it = factRev.entradas[+p[0]].f.items[+p[1]];
+    it.modo = t.value || null;
+    const tr = t.closest('tr'); if(tr) tr.classList.toggle('fact-rev-pend', !it.modo);
+    if(it.modo){
+      // Misma respuesta para los demás pendientes iguales de esta tanda.
+      const clave = factClaveMemoria(it);
+      factRev.entradas.forEach((en, a) => en.f.items.forEach((o, b) => {
+        if(!o.modo && factClaveMemoria(o) === clave){
+          o.modo = it.modo;
+          const s = document.querySelector('[data-rev-sel="' + a + '|' + b + '"]');
+          if(s){ s.value = it.modo; const r = s.closest('tr'); if(r) r.classList.remove('fact-rev-pend'); }
+        }
+      }));
+    }
+  }
+  factRevResumen();
+}
+
+function factRevOnInput(e){
+  if(!factRev) return;
+  const t = e.target;
+  if(t.dataset.revMonto !== undefined){
+    const i = +t.dataset.revMonto;
+    factRev.entradas[i].f.monto = parseFloat(t.value) || 0;
+    const c = document.querySelector('[data-rev-cred="' + i + '"]');
+    if(c) c.textContent = fmtMoney(factRound(factRev.entradas[i].f.monto * FACT_IVA));
+    factRevResumen();
+  }
+}
+
+// ----- Ventas (PDF): lee todo, muestra la revisión y recién al confirmar guarda -----
+async function factProcesarArchivos(files){
+  if(factProcesando) return;
+  const lista = Array.from(files || []).filter(f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+  if(!lista.length){ toast('Elige uno o varios PDF de facturas', 'error'); return; }
+  factProcesando = true;
+  factRevAbrir('ventas');
+  const d = factLoad();
+  try{
+    await factAsegurarPdfJs();
+    for(let i = 0; i < lista.length; i++){
+      const file = lista[i];
+      factRevProgreso(i, lista.length, file.name);
+      try{
+        const rows = await factLeerFilas(file);
+        const f = facturaParseRows(rows);
+        if(!f.items.length){
+          const cp = factCompraParse(rows);
+          factRev.fallidas.push(file.name + ((d.nit && cp.nitComprador === d.nit && cp.monto > 0) ? ' (parece factura de COMPRA: súbela en Compras)' : ''));
+          continue;
+        }
+        const suma = factRound(f.items.reduce((s, it) => s + it.importe, 0));
+        const msgs = [];
+        let estado = 'ok';
+        f.items.forEach(it => { it.modo = factClasificar(it); it.auto = it.modo; });
+        if(f.total){
+          msgs.push(Math.abs(suma - f.total) <= 0.05
+            ? '✔ La suma de los productos (' + fmtMoney(suma) + ') coincide con el total de la factura'
+            : '⚠️ La suma (' + fmtMoney(suma) + ') NO coincide con el total de la factura (' + fmtMoney(f.total) + '): revisa que no falte ninguna fila');
+        }
+        if(!f.fecha){ f.fecha = boliviaDateKey(new Date()); msgs.unshift('⚠️ No encontré la fecha en el PDF: elígela arriba'); }
+        if(!f.total) f.total = suma;
+        const dup = d.regVentas.some(v => factVentaIgual(v, f)) || factRev.entradas.some(en => factVentaIgual(en.f, f));
+        if(dup){ estado = 'dup'; msgs.unshift('Ya estaba registrada (se deja sin marcar)'); }
+        f.archivo = file.name;
+        factRev.entradas.push({ ok: estado !== 'dup', estado, msg: msgs.join(' · '), file: file.name, f });
+      }catch(err){
+        console.error('Factura PDF error:', file.name, err);
+        factRev.fallidas.push(file.name);
+      }
+    }
+    if(!factRev.entradas.length){
+      const fal = factRev.fallidas.slice();
+      factRevCerrar();
+      toast('No encontré productos en: ' + (fal.join(', ') || 'los PDF') + '. ¿Son facturas digitales originales (no fotos)?', 'error');
+      return;
+    }
+    factRevMostrar();
+  }catch(err){
+    factRevCerrar();
+    toast('Error al leer el PDF: ' + ((err && err.message) || err), 'error');
+  }finally{
+    factProcesando = false;
+  }
+}
+
+// ----- Compras (PDF): solo importe base de crédito fiscal + fecha -----
+async function factProcesarCompras(files){
+  if(factProcesando) return;
+  const lista = Array.from(files || []).filter(f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+  if(!lista.length){ toast('Elige uno o varios PDF de facturas de compra', 'error'); return; }
+  factProcesando = true;
+  factRevAbrir('compras');
+  const d = factLoad();
+  try{
+    await factAsegurarPdfJs();
+    for(let i = 0; i < lista.length; i++){
+      const file = lista[i];
+      factRevProgreso(i, lista.length, file.name);
+      try{
+        const f = factCompraParse(await factLeerFilas(file));
+        if(!(f.monto > 0)){ factRev.fallidas.push(file.name); continue; }
+        let estado = 'ok';
+        const msgs = [];
+        if(d.nit && f.nitProv === d.nit){ estado = 'venta'; msgs.push('Parece una VENTA tuya (el emisor eres tú): súbela en Ventas'); }
+        else if(d.nit && f.nitComprador && f.nitComprador !== d.nit){ estado = 'ajena'; msgs.push('No está a tu NIT (' + f.nitComprador + '): no da crédito fiscal'); }
+        if(!f.fecha){ f.fecha = boliviaDateKey(new Date()); msgs.push('⚠️ No encontré la fecha: elígela'); }
+        const dup = d.regCompras.some(c => factCompraIgual(c, f)) || factRev.entradas.some(en => factCompraIgual(en.f, f));
+        if(dup){ estado = 'dup'; msgs.unshift('Ya estaba registrada (se deja sin marcar)'); }
+        if(!msgs.length) msgs.push('✔ Listo');
+        f.archivo = file.name;
+        factRev.entradas.push({ ok: estado === 'ok', estado, msg: msgs.join(' · '), file: file.name, f });
+      }catch(err){
+        console.error('Factura compra PDF error:', file.name, err);
+        factRev.fallidas.push(file.name);
+      }
+    }
+    if(!factRev.entradas.length){
+      const fal = factRev.fallidas.slice();
+      factRevCerrar();
+      toast('No pude leer el importe en: ' + (fal.join(', ') || 'los PDF'), 'error');
+      return;
+    }
+    factRevMostrar();
+  }catch(err){
+    factRevCerrar();
+    toast('Error al leer el PDF: ' + ((err && err.message) || err), 'error');
+  }finally{
+    factProcesando = false;
+  }
+}
+
+function factRevConfirmar(){
+  if(!factRev) return;
+  const sel = factRev.entradas.filter(e => e.ok);
+  if(!sel.length){ toast('Marca al menos una factura para registrar', 'error'); return; }
+  for(const e of sel){
+    if(!factFechaOk(e.f.fecha)){ toast('Falta la fecha de la factura N° ' + (e.f.nro || '?'), 'error'); return; }
+    if(factRev.tipo === 'compras' && !(e.f.monto > 0)){ toast('Falta el monto de la factura N° ' + (e.f.nro || '?'), 'error'); return; }
+  }
+  const d = factLoad();
+  const cfg = {};
+  const hechas = [];
+  if(factRev.tipo === 'compras'){
+    sel.forEach(e => {
+      const f = e.f;
+      if(d.regCompras.some(c => factCompraIgual(c, f))) return;
+      const reg = factTocar({
+        id: factId(), fecha: f.fecha, monto: factRound(f.monto),
+        nota: (f.proveedor || 'Proveedor') + (f.nro ? ' · Fact. N° ' + f.nro : ''),
+        nro: f.nro, nitProv: f.nitProv, proveedor: f.proveedor, archivo: f.archivo
+      });
+      d.regCompras.push(reg);
+      hechas.push({ kind: 'c', rec: reg });
+      if(!d.nit && f.nitComprador){ d.nit = f.nitComprador; cfg.nit = d.nit; }
+    });
+  }else{
+    sel.forEach(e => {
+      const f = e.f;
+      if(d.regVentas.some(v => factVentaIgual(v, f))) return;
+      f.items.forEach(it => {
+        if(it.modo && it.modo !== it.auto){
+          const clave = factClaveMemoria(it);
+          d.memoria[clave] = it.modo;
+          cfg.memoria = cfg.memoria || {};
+          cfg.memoria[clave] = it.modo;
+        }
+        delete it.auto;
+      });
+      const reg = factTocar({
+        id: factId(), nro: f.nro, autorizacion: f.autorizacion, fecha: f.fecha,
+        cliente: f.cliente, nit: f.nit, total: f.total, archivo: f.archivo, items: f.items
+      });
+      d.regVentas.push(reg);
+      hechas.push({ kind: 'v', rec: reg });
+      if(!d.nit && f.nitEmisor){ d.nit = f.nitEmisor; cfg.nit = d.nit; }
+    });
+  }
+  const tipo = factRev.tipo;
+  factSave();
+  hechas.forEach(h => factSubirReg(h.kind, h.rec));
+  if(Object.keys(cfg).length) factSubirCfg(cfg);
+  if(hechas.length){
+    const meses = Array.from(new Set(hechas.map(h => factMesDe(h.rec.fecha))));
+    factMes = meses.length === 1 ? meses[0] : 'todos';
+  }
+  factRevCerrar();
+  renderFacturas();
+  if(!hechas.length){ toast('No se registró nada (ya estaban registradas)', 'error'); return; }
+  const tot = factRound(hechas.reduce((a, h) => a + (tipo === 'compras' ? h.rec.monto : h.rec.total), 0));
+  toast(hechas.length + (tipo === 'compras' ? ' compra(s) registrada(s)' : ' factura(s) de venta registrada(s)') + ' (' + fmtMoney(tot) + ')', 'success');
+}
+
+function factResolver(facturaId, idx, modo){
+  const d = factLoad();
+  const v = d.regVentas.find(x => x.id === facturaId);
+  const it = v && v.items[idx];
+  if(!it) return;
+  it.modo = modo || null;
+  const tocadas = [v];
+  let cfgMem = null;
+  if(modo){
+    const clave = factClaveMemoria(it);
+    d.memoria[clave] = modo;
+    cfgMem = { memoria: { [clave]: modo } };
+    // Aplica la misma respuesta a los demás pendientes iguales.
+    d.regVentas.forEach(x => x.items.forEach(o => {
+      if(!o.modo && factClaveMemoria(o) === clave){ o.modo = modo; if(tocadas.indexOf(x) < 0) tocadas.push(x); }
+    }));
+  }
+  tocadas.forEach(x => { factTocar(x); factSubirReg('v', x); });
+  if(cfgMem) factSubirCfg(cfgMem);
+  factSave();
+  renderFacturas();
+}
+
+function factBorrarFactura(id){
+  const d = factLoad();
+  const v = d.regVentas.find(x => x.id === id);
+  if(!v || !confirm('¿Borrar la factura N° ' + (v.nro || '?') + ' (' + fmtMoney(v.total) + ')?')) return;
+  d.regVentas = d.regVentas.filter(x => x.id !== id);
+  factSave();
+  factNubeBorrar('v', id);
+  renderFacturas();
+}
+
+function factAgregarCompra(){
+  const monto = parseFloat(document.getElementById('factCompraMonto').value);
+  const fecha = document.getElementById('factCompraFecha').value || boliviaDateKey(new Date());
+  const nota = document.getElementById('factCompraNota').value.trim();
+  if(!(monto > 0)){ toast('Escribe el monto total de la compra con factura', 'error'); return; }
+  const d = factLoad();
+  const reg = factTocar({ id: factId(), fecha, monto: factRound(monto), nota });
+  d.regCompras.push(reg);
+  factSave();
+  factSubirReg('c', reg);
+  if(factMes !== 'todos') factMes = factMesDe(fecha);
+  renderFacturas();
+  toast('Compra con factura registrada', 'success');
+}
+
+function factBorrarCompra(id){
+  const d = factLoad();
+  const c = d.regCompras.find(x => x.id === id);
+  if(!c || !confirm('¿Borrar la compra de ' + fmtMoney(c.monto) + '?')) return;
+  d.regCompras = d.regCompras.filter(x => x.id !== id);
+  factSave();
+  factNubeBorrar('c', id);
+  renderFacturas();
+}
+
+function factAgregarVentaMes(){
+  const mes = (document.getElementById('factVmMes').value || '').trim();
+  const manual = parseFloat(document.getElementById('factVmManual').value) || 0;
+  const electrico = parseFloat(document.getElementById('factVmElec').value) || 0;
+  const nota = document.getElementById('factVmNota').value.trim();
+  if(!/^\d{4}-\d{2}$/.test(mes)){ toast('Elige el mes (ej. 2026-03)', 'error'); return; }
+  if(!(manual > 0) && !(electrico > 0)){ toast('Escribe el total de ventas con factura (Manuales y/o Eléctricas)', 'error'); return; }
+  const d = factLoad();
+  const reg = factTocar({ id: factId(), mes, manual: factRound(manual), electrico: factRound(electrico), nota });
+  d.regVentasMes.push(reg);
+  factSave();
+  factSubirReg('m', reg);
+  if(factMes !== 'todos') factMes = mes;
+  renderFacturas();
+  toast('Ventas de ' + factMesLabel(mes) + ' registradas', 'success');
+}
+
+function factBorrarVentaMes(id){
+  const d = factLoad();
+  const x = d.regVentasMes.find(o => o.id === id);
+  if(!x || !confirm('¿Borrar las ventas anotadas de ' + factMesLabel(x.mes) + '?')) return;
+  d.regVentasMes = d.regVentasMes.filter(o => o.id !== id);
+  factSave();
+  factNubeBorrar('m', id);
+  renderFacturas();
+}
+
+// ---------- Pantalla ----------
+function renderFacturas(){
+  const root = document.getElementById('view-facturas');
+  if(!root) return;
+  const d = factLoad();
+  if(!factNubeUnsub) factNubeIniciar();
+  if(!factMes) factMes = factProximoPeriodo();
+  const sel = document.getElementById('factMes');
+  const meses = factMesesRango().slice().reverse();
+  if(factMes !== 'todos' && meses.indexOf(factMes) < 0) meses.unshift(factMes);
+  sel.innerHTML = meses.map(m => `<option value="${m}">${escapeHtml(factMesLabel(m))}</option>`).join('') + '<option value="todos">Todo el año (acumulado)</option>';
+  sel.value = factMes;
+  root.querySelectorAll('[data-fact-tab]').forEach(b => b.classList.toggle('active', b.dataset.factTab === factTab));
+
+  const abiertas = Array.from(root.querySelectorAll('details.fact-det[open]')).map(x => x.dataset.fid);
+  const c = factCalc();
+  const r = c.fila;
+  const periodo = factMes === 'todos' ? 'todo el año' : factMesLabel(factMes);
+  const vence = factMes !== 'todos' ? factVenceTxt(factMes) : '';
+  document.getElementById('factResumen').innerHTML = `
+    <div class="cards-grid">
+      <div class="stat-card"><div class="stat-label">🛒 Compras con factura</div><div class="stat-value">${fmtMoney(r.compras)}</div></div>
+      <div class="stat-card"><div class="stat-label">💰 Ventas con factura</div><div class="stat-value">${fmtMoney(r.ventas)}</div></div>
+      <div class="stat-card" style="border-left-color:${r.ivaPagar > 0 ? 'var(--danger)' : 'var(--success)'};"><div class="stat-label">IVA a pagar (13 % − crédito)</div><div class="stat-value">${fmtMoney(r.ivaPagar)}</div></div>
+      <div class="stat-card" style="border-left-color:var(--warning);"><div class="stat-label">IT a pagar (3 %)</div><div class="stat-value">${fmtMoney(r.it)}</div></div>
+      <div class="stat-card" style="border-left-color:var(--danger);"><div class="stat-label">TOTAL a pagar</div><div class="stat-value">${fmtMoney(r.total)}</div></div>
+    </div>
+    <div class="fact-estado ${r.saldoSig > 0 ? 'ok' : ''}" ${r.saldoSig > 0 ? '' : 'style="background:rgba(220,38,38,.12); border:1px solid var(--danger);"'}>
+      ${r.saldoSig > 0
+        ? `<strong style="color:var(--success);">1. ✅ Crédito fiscal acumulado: ${fmtMoney(r.saldoSig)}</strong>
+           <br>Con el 13 %: equivale a poder facturar <strong>${fmtMoney(r.margen)}</strong> más sin pagar IVA (${fmtMoney(r.saldoSig)} ÷ 13 %). El IT (3 %) se paga igual.`
+        : `<strong style="color:var(--danger);">1. ⚠️ SIN crédito fiscal acumulado: ${fmtMoney(0)}</strong>
+           <br style="color:var(--danger);"><span style="color:var(--danger);">Con el 13 %: ${fmtMoney(0)}. Cada Bs 100 que factures paga Bs 13 de IVA + Bs 3 de IT (16 %). Necesitas compras con factura para generar crédito.</span>`}
+      ${vence ? `<br>📅 Este periodo se declara y paga hasta el <strong>${vence}</strong>.` : ''}
+    </div>
+    <p class="hint fact-nube">${factNubeUnsub
+      ? '☁️ Sincronizado con Firebase: los demás dispositivos ven estos mismos datos.'
+      : '💾 Solo en este dispositivo (Firebase está apagado o sin conexión). Al conectarlo se suben solos.'}</p>`;
+
+  const body = document.getElementById('factBody');
+  body.innerHTML = factTab === 'compras' ? factHtmlCompras(c)
+    : factTab === 'impuestos' ? factHtmlImpuestos(c)
+    : factHtmlVentas(c);
+  body.querySelectorAll('details.fact-det').forEach(x => { if(abiertas.indexOf(x.dataset.fid) >= 0) x.open = true; });
+  const f = document.getElementById('factCompraFecha');
+  if(f && !f.value) f.value = boliviaDateKey(new Date());
+  const vm = document.getElementById('factVmMes');
+  if(vm && !vm.value) vm.value = factMes !== 'todos' ? factMes : boliviaDateKey(new Date()).slice(0, 7);
+}
+
+function factHtmlCompras(c){
+  const filas = c.compras.slice().sort((a, b) => String(b.fecha).localeCompare(String(a.fecha))).map(x => `
+    <tr>
+      <td>${escapeHtml(x.fecha)}</td>
+      <td>${escapeHtml(x.nota || '—')}</td>
+      <td style="text-align:right;">${fmtMoney(x.monto)}</td>
+      <td style="text-align:right;">${fmtMoney(factRound(x.monto * FACT_IVA))}</td>
+      <td><button class="btn btn-secondary btn-sm" data-fact-del-compra="${x.id}">🗑️</button></td>
+    </tr>`).join('');
+  return `
+    <div class="toolbar">
+      <button class="btn btn-primary" data-fact-subir-compra>📄 Subir facturas de compra PDF</button>
+      <span class="hint">Solo se toma el importe y la fecha; no hace falta ver los productos.</span>
+    </div>
+    <p class="hint" id="factStatusC" style="display:none; margin-bottom:12px;"></p>
+    <div class="panel"><div class="panel-body">
+      <p class="hint" style="margin:0 0 10px;">O escribe a mano el <strong>total de lo que compraste con factura</strong> (con la fecha de la compra; sirve también para meses anteriores). El 13 % de ese monto es tu crédito fiscal.</p>
+      <div class="fact-form">
+        <label>Total compra con factura (Bs) *<input type="number" id="factCompraMonto" class="input" step="0.01" min="0.01" placeholder="0.00"></label>
+        <label>Fecha<input type="date" id="factCompraFecha" class="input"></label>
+        <label>Detalle (opcional)<input type="text" id="factCompraNota" class="input" placeholder="Ej: Truper, proveedor..."></label>
+        <button class="btn btn-primary" data-fact-add-compra>➕ Agregar</button>
+      </div>
+    </div></div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Fecha</th><th>Detalle</th><th style="text-align:right;">Monto</th><th style="text-align:right;">Crédito 13 %</th><th></th></tr></thead>
+        <tbody>${filas || '<tr><td colspan="5" class="hint" style="text-align:center;">Sin compras con factura en este periodo</td></tr>'}</tbody>
+      </table>
+    </div>`;
+}
+
+function factHtmlVentas(c){
+  const r = c.fila;
+  const pend = [];
+  c.ventas.forEach(v => v.items.forEach((it, idx) => { if(!it.modo) pend.push({ v, it, idx }); }));
+  const it3 = n => fmtMoney(factRound(n * FACT_PORC));
+  const pendHtml = pend.length ? `
+    <div class="panel fact-pend"><div class="panel-header"><h3>⚠️ ${pend.length} producto(s) sin clasificar</h3></div>
+    <div class="panel-body">
+      <p class="hint" style="margin:0 0 10px;">No encontré estos productos (o no tienen código). Dime a cuál grupo van; lo recordaré para las próximas facturas.</p>
+      ${pend.map(p => `
+        <div class="fact-pend-row">
+          <div class="fact-pend-desc">
+            <strong>${escapeHtml(p.it.codigo || 'Sin código')}</strong> — ${escapeHtml(p.it.descripcion)}
+            <small>Factura N° ${escapeHtml(p.v.nro || '?')} · ${fmtMoney(p.it.importe)}</small>
+          </div>
+          <div class="fact-pend-btns">
+            <button class="btn btn-secondary btn-sm" data-fact-res="${p.v.id}|${p.idx}|manual">🛠️ Manual</button>
+            <button class="btn btn-secondary btn-sm" data-fact-res="${p.v.id}|${p.idx}|electrico">⚡ Eléctrica</button>
+          </div>
+        </div>`).join('')}
+    </div></div>` : '';
+
+  const facturas = c.ventas.slice().sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || Number(b.nro) - Number(a.nro)).map(v => `
+    <details class="fact-det" data-fid="${v.id}">
+      <summary>
+        <span><strong>N° ${escapeHtml(v.nro || '?')}</strong> · ${escapeHtml(v.fecha)} · ${escapeHtml(v.cliente || '')}</span>
+        <span><strong>${fmtMoney(v.total)}</strong>
+          <button class="btn btn-secondary btn-sm" data-fact-del-venta="${v.id}" title="Borrar factura">🗑️</button></span>
+      </summary>
+      <div class="table-wrap" style="box-shadow:none;">
+        <table class="table">
+          <thead><tr><th>Código</th><th>Descripción</th><th style="text-align:right;">Importe</th><th>Grupo</th></tr></thead>
+          <tbody>${v.items.map((it, idx) => `
+            <tr>
+              <td>${escapeHtml(it.codigo || '—')}</td>
+              <td>${escapeHtml(it.descripcion)}${it.cantidad !== 1 ? ' <small>(x' + it.cantidad + ')</small>' : ''}</td>
+              <td style="text-align:right;">${fmtMoney(it.importe)}</td>
+              <td>
+                <select class="input" data-fact-sel="${v.id}|${idx}">
+                  <option value="" ${!it.modo ? 'selected' : ''}>— elegir —</option>
+                  <option value="manual" ${it.modo === 'manual' ? 'selected' : ''}>🛠️ Manual</option>
+                  <option value="electrico" ${it.modo === 'electrico' ? 'selected' : ''}>⚡ Eléctrica</option>
+                </select>
+              </td>
+            </tr>`).join('')}</tbody>
+        </table>
+      </div>
+    </details>`).join('');
+
+  const mesesManuales = c.ventasMes.slice().sort((a, b) => String(b.mes).localeCompare(String(a.mes))).map(x => `
+    <tr>
+      <td>${escapeHtml(factMesLabel(x.mes))}</td>
+      <td style="text-align:right;">${fmtMoney(x.manual)}</td>
+      <td style="text-align:right;">${fmtMoney(x.electrico)}</td>
+      <td>${escapeHtml(x.nota || '—')}</td>
+      <td><button class="btn btn-secondary btn-sm" data-fact-del-vmes="${x.id}">🗑️</button></td>
+    </tr>`).join('');
+
+  return `
+    <div class="toolbar">
+      <button class="btn btn-primary" data-fact-subir>📄 Subir facturas PDF</button>
+      <span class="hint">Puedes elegir varias a la vez (ej. 15).</span>
+    </div>
+    <p class="hint" id="factStatus" style="display:none; margin-bottom:12px;"></p>
+    ${pendHtml}
+    <div class="panel">
+      <div class="panel-header"><h3>Resultado — ${escapeHtml(factMes === 'todos' ? 'todo el año' : factMesLabel(factMes))}</h3><span class="hint">${c.ventas.length} factura(s) PDF</span></div>
+      <div class="table-wrap" style="box-shadow:none; border-radius:0;">
+        <table class="table fact-result">
+          <thead><tr><th>Grupo</th><th style="text-align:right;">Total vendido</th><th style="text-align:right;">IT 3 %</th></tr></thead>
+          <tbody>
+            <tr><td>🛠️ Herramientas Manuales</td><td style="text-align:right;">${fmtMoney(r.manual)}</td><td style="text-align:right;">${it3(r.manual)}</td></tr>
+            <tr><td>⚡ Herramientas Eléctricas</td><td style="text-align:right;">${fmtMoney(r.electrico)}</td><td style="text-align:right;">${it3(r.electrico)}</td></tr>
+            ${r.pend > 0 ? `<tr><td>⚠️ Sin clasificar</td><td style="text-align:right;">${fmtMoney(r.pend)}</td><td style="text-align:right;">${it3(r.pend)}</td></tr>` : ''}
+            <tr class="fact-total"><td><strong>TOTAL</strong></td><td style="text-align:right;"><strong>${fmtMoney(r.ventas)}</strong></td><td style="text-align:right;"><strong>${it3(r.ventas)}</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    ${facturas || '<p class="hint" style="text-align:center;">Aún no hay facturas PDF en este periodo.</p>'}
+    <details class="fact-det" style="margin-top:16px;">
+      <summary><span><strong>➕ Anotar ventas con factura de un mes sin PDF</strong> (enero–noviembre, etc.)</span></summary>
+      <div class="panel-body">
+        <div class="fact-form">
+          <label>Mes *<input type="month" id="factVmMes" class="input" placeholder="2026-03"></label>
+          <label>Manuales (Bs)<input type="number" id="factVmManual" class="input" step="0.01" min="0" placeholder="0.00"></label>
+          <label>Eléctricas (Bs)<input type="number" id="factVmElec" class="input" step="0.01" min="0" placeholder="0.00"></label>
+          <label>Nota (opcional)<input type="text" id="factVmNota" class="input"></label>
+          <button class="btn btn-primary" data-fact-add-vmes>➕ Agregar</button>
+        </div>
+        ${mesesManuales ? `<div class="table-wrap" style="margin-top:12px; box-shadow:none;"><table class="table">
+          <thead><tr><th>Mes</th><th style="text-align:right;">Manuales</th><th style="text-align:right;">Eléctricas</th><th>Nota</th><th></th></tr></thead>
+          <tbody>${mesesManuales}</tbody></table></div>` : ''}
+      </div>
+    </details>`;
+}
+
+function factHtmlImpuestos(c){
+  const d = factLoad();
+  const filas = c.filas;
+  const prox = filas.find(f => f.mes === factProximoPeriodo());
+  const tot = k => factRound(filas.reduce((a, f) => a + f[k], 0));
+  const money = n => fmtMoney(n);
+  const proxHtml = prox ? `
+    <div class="fact-prox">
+      <div class="fact-prox-t">📅 Próximo pago: periodo <strong>${escapeHtml(factMesLabel(prox.mes))}</strong>${' — vence el <strong>' + factVenceTxt(prox.mes) + '</strong>'}</div>
+      <div class="fact-prox-n">
+        <span>IVA <strong>${money(prox.ivaPagar)}</strong></span> + <span>IT <strong>${money(prox.it)}</strong></span> =
+        <span class="fact-prox-total">${money(prox.total)}</span>
+      </div>
+      <small>Ventas con factura ${money(prox.ventas)} · compras con factura ${money(prox.compras)}${prox.pend > 0 ? ' · ⚠️ hay ' + money(prox.pend) + ' sin clasificar (cuentan igual para el IVA y el IT)' : ''}</small>
+    </div>` : '';
+  const filasHtml = filas.map(f => `
+    <tr class="${prox && f.mes === prox.mes ? 'fact-actual' : ''}">
+      <td>${escapeHtml(factMesLabel(f.mes))}</td>
+      <td style="text-align:right;">${money(f.compras)}</td>
+      <td style="text-align:right;">${money(f.ventas)}</td>
+      <td style="text-align:right;">${money(f.debito)}</td>
+      <td style="text-align:right;">${money(f.credito)}</td>
+      <td style="text-align:right;">${money(f.saldoAnt)}</td>
+      <td style="text-align:right;">${money(f.ivaPagar)}</td>
+      <td style="text-align:right;">${money(f.it)}</td>
+      <td style="text-align:right;"><strong>${money(f.total)}</strong></td>
+      <td>${factVenceTxt(f.mes)}</td>
+    </tr>`).join('');
+  return `
+    ${proxHtml}
+    <div class="panel"><div class="panel-body">
+      <div class="fact-form">
+        <label>Saldo de crédito fiscal (IVA) que traías de antes de enero 2026 (Bs)
+          <input type="number" id="factSaldoInicial" class="input" step="0.01" min="0" value="${d.saldoInicial || ''}" placeholder="0.00">
+        </label>
+        <label>Día límite de cada mes para declarar y pagar
+          <input type="number" id="factDiaVence" class="input" step="1" min="1" max="28" value="${d.diaVence}">
+        </label>
+        <p class="hint" style="margin:0;">Saldo: si tu F-200 de diciembre 2025 terminó con saldo a favor, anótalo. Si no, déjalo vacío.</p>
+      </div>
+    </div></div>
+    <div class="table-wrap">
+      <table class="table fact-impuestos">
+        <thead><tr>
+          <th>Periodo</th><th style="text-align:right;">Compras</th><th style="text-align:right;">Ventas</th>
+          <th style="text-align:right;">IVA débito 13 %</th><th style="text-align:right;">IVA crédito 13 %</th>
+          <th style="text-align:right;">Saldo a favor anterior</th><th style="text-align:right;">IVA a pagar</th>
+          <th style="text-align:right;">IT 3 %</th><th style="text-align:right;">Total a pagar</th><th>Vence</th>
+        </tr></thead>
+        <tbody>${filasHtml}
+          <tr class="fact-total">
+            <td><strong>TOTAL</strong></td>
+            <td style="text-align:right;"><strong>${money(tot('compras'))}</strong></td>
+            <td style="text-align:right;"><strong>${money(tot('ventas'))}</strong></td>
+            <td style="text-align:right;"><strong>${money(tot('debito'))}</strong></td>
+            <td style="text-align:right;"><strong>${money(tot('credito'))}</strong></td>
+            <td></td>
+            <td style="text-align:right;"><strong>${money(tot('ivaPagar'))}</strong></td>
+            <td style="text-align:right;"><strong>${money(tot('it'))}</strong></td>
+            <td style="text-align:right;"><strong>${money(tot('total'))}</strong></td><td></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="hint" style="margin-top:12px;">
+      Cálculo orientativo para el Régimen General: IVA 13 % sobre el total facturado (el IVA va incluido en el precio), IT 3 % sobre las ventas facturadas.
+      El impuesto de un mes se declara y paga hasta el día ${d.diaVence} del mes siguiente.
+      No incluye la actualización del saldo por UFV ni la compensación del IT con el IUE. Confírmalo con tu contador o con el SIN antes de pagar.
+    </p>`;
+}
+
+// =========================================================================
+//  PDF "RESULTADO DE FACTURAS E IMPUESTOS" (crédito que queda y cuánto pagar
+//  en Manuales, Eléctricas y total, según el periodo elegido) + WhatsApp.
+//  Solo LEE los datos de Facturas ya cargados: no toca Firebase ni guarda nada.
+//  El crédito fiscal (IVA) es uno solo para todo el negocio; para separar el
+//  pago por modo se reparte en proporción a las ventas facturadas de cada uno.
+// =========================================================================
+function factReparto(total, pesos){
+  const suma = pesos.reduce((a, x) => a + x, 0);
+  const out = pesos.map(() => 0);
+  if(!(suma > 0)) return out;
+  let ult = -1;
+  pesos.forEach((x, i) => { if(x > 0) ult = i; out[i] = factRound(total * x / suma); });
+  const dif = factRound(total - out.reduce((a, x) => a + x, 0));
+  if(ult >= 0) out[ult] = factRound(out[ult] + dif);
+  return out;
+}
+
+// Desglose de UN mes por grupo (Manuales / Eléctricas / sin clasificar).
+function factDesgloseMes(f){
+  const defs = [['manual', '🛠️ Herramientas Manuales', f.manual], ['electrico', '⚡ Herramientas Eléctricas', f.electrico]];
+  if(f.pend > 0) defs.push(['pend', '❔ Sin clasificar', f.pend]);
+  const pesos = defs.map(x => x[2]);
+  const disp = factRound(f.credito + f.saldoAnt);
+  const usado = factRound(Math.min(f.debito, disp));
+  const deb = factReparto(f.debito, pesos);
+  const ap = factReparto(usado, pesos);
+  const it = factReparto(f.it, pesos);
+  return {
+    usado, disp,
+    grupos: defs.map((x, i) => {
+      const iva = factRound(deb[i] - ap[i]);
+      return { key: x[0], label: x[1], ventas: factRound(x[2]), debito: deb[i], credAp: ap[i], iva, it: it[i], total: factRound(iva + it[i]) };
+    })
+  };
+}
+
+// Todo lo que lleva el PDF para el periodo elegido (un mes o el acumulado).
+function factResultadoPeriodo(){
+  const c = factCalc();
+  const r = c.fila;
+  const meses = factMes === 'todos' ? c.filas : [r];
+  const grupos = {};
+  let usado = 0;
+  meses.forEach(f => {
+    const d = factDesgloseMes(f);
+    usado += d.usado;
+    d.grupos.forEach(g => {
+      const a = grupos[g.key] || (grupos[g.key] = { key: g.key, label: g.label, ventas: 0, debito: 0, credAp: 0, iva: 0, it: 0, total: 0 });
+      ['ventas', 'debito', 'credAp', 'iva', 'it', 'total'].forEach(k => { a[k] = factRound(a[k] + g[k]); });
+    });
+  });
+  const lista = ['manual', 'electrico', 'pend'].filter(k => grupos[k] && (k !== 'pend' || grupos[k].ventas > 0)).map(k => grupos[k]);
+  if(!lista.length) ['manual', 'electrico'].forEach((k, i) => lista.push({ key: k, label: i ? '⚡ Herramientas Eléctricas' : '🛠️ Herramientas Manuales', ventas: 0, debito: 0, credAp: 0, iva: 0, it: 0, total: 0 }));
+  return { r, grupos: lista, usado: factRound(usado), meses };
+}
+
+// Detalle del periodo para el PDF: ventas por producto (separadas por modo) y compras.
+function factResultadoDetalle(){
+  const c = factCalc();
+  const g = { manual: [], electrico: [], pend: [] };
+  c.ventas.forEach(v => {
+    (v.items || []).forEach(it => {
+      const k = it.modo === 'manual' ? 'manual' : (it.modo === 'electrico' ? 'electrico' : 'pend');
+      g[k].push({
+        fecha: v.fecha || '', nro: v.nro || '', codigo: it.codigo || '', descripcion: it.descripcion || '',
+        cantidad: Number(it.cantidad) || 0, precio: Number(it.precio) || 0,
+        descuento: Number(it.descuento) || 0, importe: Number(it.importe) || 0
+      });
+    });
+  });
+  Object.keys(g).forEach(k => g[k].sort((a, b) => String(a.fecha).localeCompare(String(b.fecha))));
+  const compras = c.compras.slice().sort((a, b) => String(a.fecha).localeCompare(String(b.fecha))).map(x => ({
+    fecha: x.fecha || '',
+    empresa: String(x.proveedor || x.nota || '').replace(/\s*·\s*Fact\.?\s*N°.*$/i, '').trim() || '—',
+    monto: Number(x.monto) || 0
+  }));
+  return { ventas: g, compras, ventasMes: c.ventasMes };
+}
+
+function factBuildResultadoHtml(preview){
+  const R = factResultadoPeriodo();
+  const r = R.r;
+  const periodo = factMesLabel(factMes);
+  const vence = factMes !== 'todos' ? factVenceTxt(factMes) : '';
+  const m = n => escapeHtml(fmtMoney(n));
+  const hoy = boliviaDateKey(new Date()).split('-').reverse().join('/');
+  const tot = k => factRound(R.grupos.reduce((a, g) => a + g[k], 0));
+  const color = { manual: '#f26522', electrico: '#f6c000', pend: '#999999' };
+  const nombre = { manual: 'Manuales', electrico: 'Eléctricas', pend: 'Sin clasificar' };
+  const D = factResultadoDetalle();
+  const fFmt = f => { const p = String(f || '').split('-'); return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : escapeHtml(f || ''); };
+  const tablaVentas = (key, titulo) => {
+    const lst = D.ventas[key];
+    if(!lst.length) return '';
+    const sub = factRound(lst.reduce((a, x) => a + x.importe, 0));
+    const hayDesc = lst.some(x => x.descuento > 0);
+    return `
+  <h2><span class="dot" style="background:${color[key]};"></span>${titulo} — ${lst.length} producto(s)</h2>
+  <table class="det">
+    <thead><tr><th class="l" style="width:11%;">Fecha</th><th class="l" style="width:14%;">Código</th><th class="l">Descripción</th><th style="width:8%;">Cant.</th><th style="width:13%;">Precio</th>${hayDesc ? '<th style="width:11%;">Desc.</th>' : ''}<th style="width:14%;">Importe</th></tr></thead>
+    <tbody>${lst.map(x => `
+      <tr><td class="l n">${fFmt(x.fecha)}</td><td class="l n">${escapeHtml(x.codigo || '—')}</td><td class="l n">${escapeHtml(x.descripcion)}</td><td>${x.cantidad}</td><td>${m(x.precio)}</td>${hayDesc ? '<td>' + m(x.descuento) + '</td>' : ''}<td class="b">${m(x.importe)}</td></tr>`).join('')}
+      <tr class="tot"><td class="l" colspan="${hayDesc ? 6 : 5}">TOTAL ${titulo.toUpperCase()}</td><td>${m(sub)}</td></tr>
+    </tbody>
+  </table>`;
+  };
+  const hayVentasDet = D.ventas.manual.length || D.ventas.electrico.length || D.ventas.pend.length;
+  const ventasMesHtml = D.ventasMes.length ? `
+  <p class="nota" style="color:#555;">Ventas anotadas a mano (sin PDF de factura): ${D.ventasMes.map(x => escapeHtml(factMesLabel(x.mes)) + ' — Manuales ' + m(x.manual) + ', Eléctricas ' + m(x.electrico)).join(' · ')}</p>` : '';
+  const totCompras = factRound(D.compras.reduce((a, x) => a + x.monto, 0));
+  const comprasHtml = `
+  <h2>Compras con factura</h2>
+  ${D.compras.length ? `<table class="det">
+    <thead><tr><th class="l" style="width:16%;">Fecha</th><th class="l">Empresa</th><th style="width:22%;">Monto</th></tr></thead>
+    <tbody>${D.compras.map(x => `
+      <tr><td class="l n">${fFmt(x.fecha)}</td><td class="l n">${escapeHtml(x.empresa)}</td><td class="b">${m(x.monto)}</td></tr>`).join('')}
+      <tr class="tot"><td class="l" colspan="2">TOTAL COMPRAS</td><td>${m(totCompras)}</td></tr>
+    </tbody>
+  </table>` : '<div class="meta">Sin compras con factura en este periodo.</div>'}`;
+  const quedaTxt = factMes === 'todos' ? 'Crédito que queda al final' : 'Crédito que queda (pasa al mes siguiente)';
+  const filas = R.grupos.map(g => `
+      <tr>
+        <td class="l"><span class="dot" style="background:${color[g.key] || '#999'};"></span>${escapeHtml(nombre[g.key] || g.label)}</td>
+        <td>${m(g.ventas)}</td><td>${m(g.debito)}</td><td>${m(g.credAp)}</td>
+        <td>${m(g.iva)}</td><td>${m(g.it)}</td><td class="b">${m(g.total)}</td>
+      </tr>`).join('');
+  const tarjetas = R.grupos.filter(g => g.key !== 'pend').map(g => `
+      <div class="card" style="border-top:4px solid ${color[g.key]};">
+        <div class="card-t">${escapeHtml(nombre[g.key])}</div>
+        <div class="card-v">${m(g.total)}</div>
+        <div class="card-s">IVA ${m(g.iva)} + IT ${m(g.it)}</div>
+      </div>`).join('');
+  return `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Facturas e impuestos - ${escapeHtml(periodo)}</title>
+<style>
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; box-sizing: border-box; }
+  @page { size: letter portrait; margin: 15mm; }
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 12px; color: #1a1a1a; margin: 0; padding: 15mm; }
+  h1 { font-size: 20px; margin: 0 0 4px 0; color: #f26522; }
+  h2 { font-size: 14px; margin: 20px 0 6px 0; color: #333; border-bottom: 2px solid #f26522; padding-bottom: 3px; }
+  .meta { font-size: 11px; color: #666; margin-bottom: 8px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; table-layout: fixed; }
+  th { background: #f26522; color: #fff; padding: 7px 5px; text-align: right; font-size: 10.5px; vertical-align: middle; }
+  th.l { text-align: left; width: 21%; }
+  td { padding: 8px 5px; text-align: right; border-bottom: 1px solid #ddd; font-size: 11.5px; word-wrap: break-word; }
+  td.l { text-align: left; font-weight: bold; }
+  td.b { font-weight: bold; }
+  tr.tot td { background: #fff3ea; font-weight: bold; border-top: 2px solid #333; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  .cred td { text-align: left; font-size: 12px; }
+  .cred td.n { text-align: right; font-weight: bold; width: 30%; }
+  .cred tr.dest td { background: #eafaf1; border-top: 2px solid #27ae60; font-size: 13px; }
+  .cards { display: flex; gap: 12px; margin-top: 8px; }
+  .card { flex: 1; border: 1px solid #ddd; border-radius: 6px; padding: 10px 12px; text-align: center; }
+  .card-t { font-size: 11px; color: #555; font-weight: bold; text-transform: uppercase; }
+  .card-v { font-size: 20px; font-weight: bold; margin: 4px 0; }
+  .card-s { font-size: 10px; color: #777; }
+  .big { margin-top: 16px; padding: 12px; border: 2px solid #c0392b; border-radius: 8px; text-align: center; }
+  .big span { display: block; font-size: 11px; color: #555; margin-bottom: 2px; }
+  .big strong { font-size: 26px; color: #c0392b; }
+  .ok { margin-top: 10px; padding: 9px 11px; background: #eafaf1; border: 1px solid #27ae60; border-radius: 6px; font-size: 11.5px; }
+  .nota { margin-top: 16px; font-size: 9.5px; color: #888; line-height: 1.45; }
+  .footer { margin-top: 12px; font-size: 9px; color: #999; text-align: center; border-top: 1px solid #ddd; padding-top: 6px; }
+  .blk { page-break-inside: avoid; }
+  .det td.n { font-weight: normal; font-size: 10.5px; }
+  .det td.l.n { font-weight: normal; }
+  .det tr { page-break-inside: avoid; }
+  .det th.l { width: auto; }
+  @media print { body { padding: 0; } .no-print { display: none; } }
+${preview ? '  body { padding: 14px !important; }\n' : ''}</style></head><body>
+  <h1 style="font-size:22px; text-align:center; margin:0;">CONTROL MAESTRO<br>DE OPERACIONES COMERCIALES FACTURADAS</h1>
+  <div style="font-size:16px; font-weight:bold; color:#333; text-align:center; margin:4px 0 6px;">${escapeHtml(factEncabezadoLineas()[2])}</div>
+  <div class="meta" style="text-align:center;">${vence ? 'Vence el: <strong>' + vence + '</strong> &nbsp;|&nbsp; ' : ''}Generado: ${hoy}</div>
+
+  ${hayVentasDet ? tablaVentas('manual', 'Ventas Manuales') + tablaVentas('electrico', 'Ventas Eléctricas') + tablaVentas('pend', 'Ventas sin clasificar') : '<h2>Ventas del periodo</h2><div class="meta">No hay facturas de venta con productos en este periodo.</div>'}
+  ${ventasMesHtml}
+  ${comprasHtml}
+
+  <div class="blk">
+  <h2>Crédito fiscal (IVA)</h2>
+  <table class="cred">
+    <tr><td>Compras con factura</td><td class="n">${m(r.compras)}</td></tr>
+    <tr><td>Crédito generado por compras (13 %)</td><td class="n">${m(r.credito)}</td></tr>
+    <tr><td>Saldo de crédito del mes anterior</td><td class="n">${m(r.saldoAnt)}</td></tr>
+    <tr><td>Crédito disponible</td><td class="n">${m(factRound(r.credito + r.saldoAnt))}</td></tr>
+    <tr><td>Crédito usado para bajar el IVA</td><td class="n">${m(R.usado)}</td></tr>
+    <tr class="dest"><td><strong>${quedaTxt}</strong></td><td class="n">${m(r.saldoSig)}</td></tr>
+  </table>
+  ${r.saldoSig > 0
+    ? `<div class="ok"><strong style="color:#1e8449;">1. Crédito fiscal acumulado: ${m(r.saldoSig)}</strong><br>Con el 13 %: puedes facturar hasta <strong>${m(r.margen)}</strong> más sin pagar IVA (el IT 3 % se paga igual).</div>`
+    : `<div class="ok" style="background:#fdecea; border-color:#c0392b;"><strong style="color:#c0392b;">1. SIN crédito fiscal acumulado: ${m(0)}</strong><br>Con el 13 %: ${m(0)}. Cada Bs 100 que factures paga Bs 13 de IVA + Bs 3 de IT (16 %).</div>`}
+  </div>
+
+  <div class="blk">
+  <h2>Cuánto hay que pagar</h2>
+  <div class="cards">${tarjetas}
+    <div class="card" style="border-top:4px solid #c0392b;">
+      <div class="card-t">Total</div>
+      <div class="card-v" style="color:#c0392b;">${m(r.total)}</div>
+      <div class="card-s">IVA ${m(tot('iva'))} + IT ${m(tot('it'))}</div>
+    </div>
+  </div>
+  <table>
+    <thead><tr>
+      <th class="l">Grupo</th><th>Ventas con factura</th><th>IVA débito 13 %</th><th>Crédito aplicado</th>
+      <th>IVA a pagar</th><th>IT 3 %</th><th>Total a pagar</th>
+    </tr></thead>
+    <tbody>${filas}
+      <tr class="tot"><td class="l">TOTAL</td><td>${m(tot('ventas'))}</td><td>${m(tot('debito'))}</td><td>${m(tot('credAp'))}</td><td>${m(tot('iva'))}</td><td>${m(tot('it'))}</td><td>${m(tot('total'))}</td></tr>
+    </tbody>
+  </table>
+  <div class="big"><span>TOTAL A PAGAR — ${escapeHtml(periodo)}</span><strong>${m(r.total)}</strong></div>
+  </div>
+
+  <p class="nota">El crédito fiscal es uno solo para todo el negocio; para separar el pago entre Manuales y Eléctricas se reparte en proporción a las ventas facturadas de cada grupo. IVA 13 % sobre lo facturado, IT 3 % sobre las ventas facturadas. Cálculo orientativo (no incluye actualización por UFV ni compensación del IT con el IUE): confírmalo con tu contador o con el SIN antes de pagar.</p>
+  <div class="footer">TIENDA 1 — StockFerre — Facturas e impuestos — ${escapeHtml(periodo)}</div>
+</body></html>`;
+}
+
+function factTextoResultado(){
+  const R = factResultadoPeriodo();
+  const periodo = factMesLabel(factMes);
+  const g = k => R.grupos.find(x => x.key === k);
+  const man = g('manual'), ele = g('electrico');
+  return '🧾 Facturas e impuestos — ' + periodo +
+    '\n🛠️ Manuales: ' + fmtMoney(man ? man.total : 0) +
+    '\n⚡ Eléctricas: ' + fmtMoney(ele ? ele.total : 0) +
+    '\n💰 TOTAL a pagar: ' + fmtMoney(R.r.total) +
+    '\n🏦 Crédito que queda: ' + fmtMoney(R.r.saldoSig);
+}
+
+// =========================================================================
+//  PDF NATIVO (tamaño CARTA VERTICAL) del resultado de Facturas.
+//  Se dibuja directamente (texto vectorial), sin "tomar una foto" de la
+//  pantalla con html2pdf: así el tamaño de página es siempre carta vertical,
+//  no depende del tamaño de la ventana y no necesita descargar ninguna librería.
+//  Orden: ventas, compras, crédito fiscal y cuánto hay que pagar.
+// =========================================================================
+const FACT_HW = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+const FACT_HWB = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
+
+// Texto -> caracteres WinAnsi (lo que entiende la fuente Helvetica del PDF).
+function pdfEnc(s){
+  const map = { '—': '\x97', '–': '\x96', '’': '\x92', '‘': '\x91', '“': '\x93', '”': '\x94', '•': '\x95', '…': '\x85' };
+  let out = '';
+  for(const ch of String(s == null ? '' : s).normalize('NFC')){
+    const c = ch.charCodeAt(0);
+    if(map[ch]) out += map[ch];
+    else if(c >= 32 && c <= 255) out += ch;
+    else if(c === 9 || c === 10) out += ' ';
+  }
+  return out;
+}
+function pdfEsc(s){ return s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)'); }
+function pdfCharW(ch, bold){
+  const c = ch.charCodeAt(0);
+  const T = bold ? FACT_HWB : FACT_HW;
+  if(c >= 32 && c <= 126) return T[c - 32];
+  if(c === 0x97 || c === 0x85) return 1000;
+  if(c === 0x96) return 556;
+  if(c === 0x92 || c === 0x91) return 222;
+  if(c === 0x93 || c === 0x94) return 333;
+  if(c === 0x95) return 350;
+  if(c === 0xB7) return 278;
+  if(c === 0xB0) return 400;
+  if(c === 0xF7 || c === 0xD7) return 584;
+  if(c === 0xBF) return 611;
+  if(c === 0xA1) return 333;
+  const b = ch.normalize('NFD').charCodeAt(0);
+  return (b >= 32 && b <= 126) ? T[b - 32] : 556;
+}
+function pdfW(s, size, bold){ let w = 0; for(const ch of s) w += pdfCharW(ch, bold); return w * size / 1000; }
+function pdfWrap(s, maxw, size, bold){
+  s = pdfEnc(s);
+  const out = [];
+  let linea = '';
+  const empuja = pal => {
+    // palabra más ancha que la columna: se parte por letras
+    while(pdfW(pal, size, bold) > maxw && pal.length > 1){
+      let k = pal.length - 1;
+      while(k > 1 && pdfW(pal.slice(0, k), size, bold) > maxw) k--;
+      if(linea){ out.push(linea); linea = ''; }
+      out.push(pal.slice(0, k)); pal = pal.slice(k);
+    }
+    return pal;
+  };
+  s.split(/\s+/).filter(Boolean).forEach(pal => {
+    const prueba = linea ? linea + ' ' + pal : pal;
+    if(pdfW(prueba, size, bold) <= maxw){ linea = prueba; return; }
+    if(linea){ out.push(linea); linea = ''; }
+    linea = empuja(pal);
+  });
+  if(linea) out.push(linea);
+  return out.length ? out : [''];
+}
+
+// Encabezado del documento (3 líneas centradas).
+function factEncabezadoLineas(){
+  const per = factMes === 'todos' ? 'TODO EL AÑO (ACUMULADO)' : String(factMesLabel(factMes)).toUpperCase();
+  return ['CONTROL MAESTRO', 'DE OPERACIONES COMERCIALES FACTURADAS', per];
+}
+
+function factPdfNativo(){
+  const R = factResultadoPeriodo(), D = factResultadoDetalle(), r = R.r;
+  const periodo = factMesLabel(factMes);
+  const vence = factMes !== 'todos' ? factVenceTxt(factMes) : '';
+  const hoy = boliviaDateKey(new Date()).split('-').reverse().join('/');
+  const W = 612, H = 792, M = 40, CW = 532, LIM = M + 18;
+  const ORANGE = '#f26522', COLOR = { manual: '#f26522', electrico: '#f6c000', pend: '#999999' };
+  const NOMBRE = { manual: 'Manuales', electrico: 'Eléctricas', pend: 'Sin clasificar' };
+  const fFmt = f => { const p = String(f || '').split('-'); return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : String(f || ''); };
+  const pages = [];
+  let cur, y;
+  const nuevaPagina = () => { cur = []; pages.push(cur); y = H - M; };
+  nuevaPagina();
+  const rg = (hex, op) => { const n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(v => (v / 255).toFixed(3)).join(' ') + ' ' + op; };
+  const nn = v => String(Math.round(v * 100) / 100);
+  const txt = (x, yy, s, size, o) => {
+    o = o || {};
+    s = pdfEnc(s);
+    if(!s) return;
+    const w = pdfW(s, size, o.bold);
+    const xx = o.a === 'r' ? x - w : (o.a === 'c' ? x - w / 2 : x);
+    cur.push('BT /F' + (o.bold ? 2 : 1) + ' ' + size + ' Tf ' + rg(o.c || '#1a1a1a', 'rg') + ' ' + nn(xx) + ' ' + nn(yy) + ' Td (' + pdfEsc(s) + ') Tj ET');
+  };
+  const rect = (x, yy, w, h, fill, stroke, lw) => {
+    let op = '';
+    if(fill) op += rg(fill, 'rg') + ' ';
+    if(stroke) op += rg(stroke, 'RG') + ' ' + (lw || 1) + ' w ';
+    cur.push(op + nn(x) + ' ' + nn(yy) + ' ' + nn(w) + ' ' + nn(h) + ' re ' + (fill && stroke ? 'B' : (fill ? 'f' : 'S')));
+  };
+  const linea = (x1, x2, yy, c, lw) => cur.push(rg(c, 'RG') + ' ' + (lw || 0.5) + ' w ' + nn(x1) + ' ' + nn(yy) + ' m ' + nn(x2) + ' ' + nn(yy) + ' l S');
+  const punto = (cx, cy, rad, c) => {
+    const k = 0.5523 * rad;
+    cur.push(rg(c, 'rg') + ' ' + nn(cx + rad) + ' ' + nn(cy) + ' m ' +
+      nn(cx + rad) + ' ' + nn(cy + k) + ' ' + nn(cx + k) + ' ' + nn(cy + rad) + ' ' + nn(cx) + ' ' + nn(cy + rad) + ' c ' +
+      nn(cx - k) + ' ' + nn(cy + rad) + ' ' + nn(cx - rad) + ' ' + nn(cy + k) + ' ' + nn(cx - rad) + ' ' + nn(cy) + ' c ' +
+      nn(cx - rad) + ' ' + nn(cy - k) + ' ' + nn(cx - k) + ' ' + nn(cy - rad) + ' ' + nn(cx) + ' ' + nn(cy - rad) + ' c ' +
+      nn(cx + k) + ' ' + nn(cy - rad) + ' ' + nn(cx + rad) + ' ' + nn(cy - k) + ' ' + nn(cx + rad) + ' ' + nn(cy) + ' c f');
+  };
+  const necesita = h => { if(y - h < LIM) nuevaPagina(); };
+  const h2 = (label, dotC) => {
+    necesita(70);
+    y -= 26;
+    if(dotC) punto(M + 4, y + 4, 4, dotC);
+    txt(M + (dotC ? 14 : 0), y, label, 12, { bold: true, c: '#333333' });
+    linea(M, M + CW, y - 5, ORANGE, 1.5);
+    y -= 10;
+  };
+  const parrafo = (s, size, c, bold, lh) => {
+    pdfWrap(s, CW, size, bold).forEach(l => { necesita(lh + 2); y -= lh; txt(M, y, l, size, { c, bold }); });
+  };
+
+  // tabla: cols [{w,a}], head [..] (o null), rows [{cells, tot, bold, fill, span}]
+  const tabla = (cols, head, rows, o) => {
+    o = o || {};
+    const fs = o.fs || 9, col = o.color || ORANGE, lh = fs + 2.5, pad = 4;
+    const cabecera = () => {
+      if(!head) return;
+      const ls = head.map((h, i) => pdfWrap(h, cols[i].w - 2 * pad, 8.5, true));
+      const hh = Math.max.apply(null, ls.map(l => l.length)) * 11 + 8;
+      necesita(hh + 34);
+      rect(M, y - hh, CW, hh, col);
+      let x = M;
+      ls.forEach((l, i) => {
+        l.forEach((t, k) => txt(cols[i].a === 'r' ? x + cols[i].w - pad : x + pad, y - 12.5 - k * 11, t, 8.5, { bold: true, c: '#ffffff', a: cols[i].a === 'r' ? 'r' : 'l' }));
+        x += cols[i].w;
+      });
+      y -= hh;
+    };
+    cabecera();
+    rows.forEach(rw => {
+      const span = rw.span || 1;
+      const ec = span > 1 ? [{ w: cols.slice(0, span).reduce((a, c) => a + c.w, 0), a: cols[0].a }].concat(cols.slice(span)) : cols;
+      const bold = !!(rw.bold || rw.tot);
+      const celdas = rw.cells.map(c => (c && typeof c === 'object') ? c : { t: c });
+      const ls = celdas.map((c, i) => pdfWrap(String(c.t), ec[i].w - 2 * pad - (c.dot ? 10 : 0), fs, bold));
+      const rh = Math.max.apply(null, ls.map(l => l.length)) * lh + 7;
+      if(y - rh < LIM){ nuevaPagina(); cabecera(); }
+      if(rw.fill) rect(M, y - rh, CW, rh, rw.fill);
+      if(rw.tot) linea(M, M + CW, y, '#333333', 1);
+      let x = M;
+      ls.forEach((l, i) => {
+        const c = celdas[i], der = ec[i].a === 'r';
+        if(c.dot) punto(x + pad + 3, y - 3.5 - fs + fs * 0.35, 3.2, c.dot);
+        l.forEach((t, k) => txt(der ? x + ec[i].w - pad : x + pad + (c.dot ? 10 : 0), y - 3.5 - fs - k * lh, t, fs, { a: der ? 'r' : 'l', bold, c: c.c }));
+        x += ec[i].w;
+      });
+      linea(M, M + CW, y - rh, rw.line || '#dddddd', rw.line ? 1.2 : 0.5);
+      y -= rh;
+    });
+    y -= 4;
+  };
+
+  // ---------- Encabezado ----------
+  y -= 12;
+  const encab = factEncabezadoLineas();
+  encab.forEach((l, i) => {
+    const sz = i < 2 ? 17 : 14;
+    y -= sz + 5;
+    txt(M + CW / 2, y, l, sz, { bold: true, c: i < 2 ? ORANGE : '#333333', a: 'c' });
+  });
+  y -= 15;
+  txt(M + CW / 2, y, (vence ? 'Vence el: ' + vence + '   |   ' : '') + 'Generado: ' + hoy, 9, { c: '#666666', a: 'c' });
+  y -= 4;
+
+  // ---------- 1. VENTAS ----------
+  const claves = ['manual', 'electrico', 'pend'].filter(k => D.ventas[k].length);
+  if(!claves.length){
+    h2('Ventas del periodo');
+    parrafo('No hay facturas de venta con productos en este periodo.', 9, '#666666', false, 12);
+  }
+  claves.forEach(k => {
+    const lst = D.ventas[k];
+    const sub = lst.reduce((a, x) => a + x.importe, 0);
+    const hayDesc = lst.some(x => x.descuento > 0);
+    const fijos = 54 + 66 + 34 + 62 + 68 + (hayDesc ? 52 : 0);
+    const cols = [{ w: 54, a: 'l' }, { w: 66, a: 'l' }, { w: CW - fijos, a: 'l' }, { w: 34, a: 'r' }, { w: 62, a: 'r' }]
+      .concat(hayDesc ? [{ w: 52, a: 'r' }] : []).concat([{ w: 68, a: 'r' }]);
+    const head = ['Fecha', 'Código', 'Descripción', 'Cant.', 'Precio'].concat(hayDesc ? ['Desc.'] : []).concat(['Importe']);
+    const rows = lst.map(x => ({ cells: [fFmt(x.fecha), x.codigo || '—', x.descripcion, String(x.cantidad), fmtMoney(x.precio)].concat(hayDesc ? [fmtMoney(x.descuento)] : []).concat([fmtMoney(x.importe)]) }));
+    rows.push({ tot: true, fill: '#fff3ea', span: hayDesc ? 6 : 5, cells: ['TOTAL VENTAS ' + NOMBRE[k].toUpperCase(), fmtMoney(sub)] });
+    h2('Ventas ' + NOMBRE[k] + ' — ' + lst.length + ' producto(s)', COLOR[k]);
+    tabla(cols, head, rows, { fs: 8.5 });
+  });
+  if(D.ventasMes.length){
+    parrafo('Ventas anotadas a mano (sin PDF de factura): ' + D.ventasMes.map(x => factMesLabel(x.mes) + ' — Manuales ' + fmtMoney(x.manual) + ', Eléctricas ' + fmtMoney(x.electrico)).join(' · '), 8, '#555555', false, 11);
+  }
+
+  // ---------- 2. COMPRAS ----------
+  h2('Compras con factura');
+  if(D.compras.length){
+    const tc = D.compras.reduce((a, x) => a + x.monto, 0);
+    const rows = D.compras.map(x => ({ cells: [fFmt(x.fecha), x.empresa, fmtMoney(x.monto)] }));
+    rows.push({ tot: true, fill: '#fff3ea', span: 2, cells: ['TOTAL COMPRAS', fmtMoney(tc)] });
+    tabla([{ w: 80, a: 'l' }, { w: CW - 80 - 100, a: 'l' }, { w: 100, a: 'r' }], ['Fecha', 'Empresa', 'Monto'], rows, { fs: 9 });
+  }else{
+    parrafo('Sin compras con factura en este periodo.', 9, '#666666', false, 12);
+  }
+
+  // ---------- 3. CRÉDITO FISCAL ----------
+  h2('Crédito fiscal (IVA)');
+  const quedaTxt = factMes === 'todos' ? 'Crédito que queda al final' : 'Crédito que queda (pasa al mes siguiente)';
+  tabla([{ w: CW - 130, a: 'l' }, { w: 130, a: 'r' }], null, [
+    { cells: ['Compras con factura', fmtMoney(r.compras)] },
+    { cells: ['Crédito generado por compras (13 %)', fmtMoney(r.credito)] },
+    { cells: ['Saldo de crédito del mes anterior', fmtMoney(r.saldoAnt)] },
+    { cells: ['Crédito disponible', fmtMoney(r.credito + r.saldoAnt)] },
+    { cells: ['Crédito usado para bajar el IVA', fmtMoney(R.usado)] },
+    { cells: [quedaTxt, fmtMoney(r.saldoSig)], bold: true, fill: '#eafaf1', line: '#27ae60' }
+  ], { fs: 10 });
+  const tieneCred = r.saldoSig > 0;
+  const tit = tieneCred ? '1. Crédito fiscal acumulado: ' + fmtMoney(r.saldoSig) : '1. SIN crédito fiscal acumulado: ' + fmtMoney(0);
+  const det = tieneCred
+    ? 'Con el 13 %: puedes facturar hasta ' + fmtMoney(r.margen) + ' más sin pagar IVA (el IT 3 % se paga igual).'
+    : 'Con el 13 %: ' + fmtMoney(0) + '. Cada Bs 100 que factures paga Bs 13 de IVA + Bs 3 de IT (16 %).';
+  const dl = pdfWrap(det, CW - 20, 9.5, false);
+  const bh = 12 + 14 + dl.length * 12;
+  necesita(bh + 10);
+  rect(M, y - bh, CW, bh, tieneCred ? '#eafaf1' : '#fdecea', tieneCred ? '#27ae60' : '#c0392b', 1);
+  txt(M + 10, y - 17, tit, 10.5, { bold: true, c: tieneCred ? '#1e8449' : '#c0392b' });
+  dl.forEach((l, i) => txt(M + 10, y - 31 - i * 12, l, 9.5, { c: '#333333' }));
+  y -= bh + 6;
+
+  // ---------- 4. CUÁNTO HAY QUE PAGAR ----------
+  h2('Cuánto hay que pagar');
+  const tot = k => R.grupos.reduce((a, g) => a + g[k], 0);
+  const tarjetas = R.grupos.filter(g => g.key !== 'pend').map(g => ({ t: NOMBRE[g.key], v: g.total, s: 'IVA ' + fmtMoney(g.iva) + ' + IT ' + fmtMoney(g.it), c: COLOR[g.key] }))
+    .concat([{ t: 'Total', v: r.total, s: 'IVA ' + fmtMoney(tot('iva')) + ' + IT ' + fmtMoney(tot('it')), c: '#c0392b', rojo: true }]);
+  necesita(66);
+  const cw = (CW - 10 * (tarjetas.length - 1)) / tarjetas.length;
+  tarjetas.forEach((t, i) => {
+    const x = M + i * (cw + 10);
+    rect(x, y - 54, cw, 54, '#ffffff', '#dddddd', 0.8);
+    rect(x, y - 3, cw, 3, t.c);
+    txt(x + cw / 2, y - 18, t.t.toUpperCase(), 8, { bold: true, c: '#555555', a: 'c' });
+    txt(x + cw / 2, y - 35, fmtMoney(t.v), 15, { bold: true, c: t.rojo ? '#c0392b' : '#1a1a1a', a: 'c' });
+    txt(x + cw / 2, y - 47, t.s, 7.5, { c: '#777777', a: 'c' });
+  });
+  y -= 64;
+  const filas = R.grupos.map(g => ({ cells: [{ t: NOMBRE[g.key], dot: COLOR[g.key] }, fmtMoney(g.ventas), fmtMoney(g.debito), fmtMoney(g.credAp), fmtMoney(g.iva), fmtMoney(g.it), fmtMoney(g.total)], bold: false }));
+  filas.push({ tot: true, fill: '#fff3ea', cells: ['TOTAL', fmtMoney(tot('ventas')), fmtMoney(tot('debito')), fmtMoney(tot('credAp')), fmtMoney(tot('iva')), fmtMoney(tot('it')), fmtMoney(tot('total'))] });
+  tabla([{ w: 92, a: 'l' }, { w: 76, a: 'r' }, { w: 74, a: 'r' }, { w: 74, a: 'r' }, { w: 70, a: 'r' }, { w: 62, a: 'r' }, { w: 84, a: 'r' }],
+    ['Grupo', 'Ventas con factura', 'IVA débito 13 %', 'Crédito aplicado', 'IVA a pagar', 'IT 3 %', 'Total a pagar'], filas, { fs: 8.5 });
+  necesita(64);
+  y -= 6;
+  rect(M, y - 48, CW, 48, '#ffffff', '#c0392b', 1.5);
+  txt(M + CW / 2, y - 17, 'TOTAL A PAGAR — ' + periodo, 9, { c: '#555555', a: 'c' });
+  txt(M + CW / 2, y - 40, fmtMoney(r.total), 22, { bold: true, c: '#c0392b', a: 'c' });
+  y -= 58;
+  parrafo('El crédito fiscal es uno solo para todo el negocio; para separar el pago entre Manuales y Eléctricas se reparte en proporción a las ventas facturadas de cada grupo. IVA 13 % sobre lo facturado, IT 3 % sobre las ventas facturadas. Cálculo orientativo (no incluye actualización por UFV ni compensación del IT con el IUE): confírmalo con tu contador o con el SIN antes de pagar.', 7.5, '#888888', false, 10);
+
+  // ---------- Pie de página y armado del archivo PDF ----------
+  const n = pages.length;
+  pages.forEach((pg, i) => {
+    cur = pg;
+    linea(M, M + CW, M + 6, '#dddddd', 0.5);
+    txt(W / 2, M - 6, 'TIENDA 1 — StockFerre — Facturas e impuestos — ' + periodo + '   |   Página ' + (i + 1) + ' de ' + n, 7.5, { c: '#999999', a: 'c' });
+  });
+  const objs = [];
+  objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objs[2] = '<< /Type /Pages /Kids [' + pages.map((_, i) => (5 + 2 * i) + ' 0 R').join(' ') + '] /Count ' + n + ' >>';
+  objs[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+  objs[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
+  pages.forEach((pg, i) => {
+    const s = pg.join('\n');
+    objs[5 + 2 * i] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + W + ' ' + H + '] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ' + (6 + 2 * i) + ' 0 R >>';
+    objs[6 + 2 * i] = '<< /Length ' + s.length + ' >>\nstream\n' + s + '\nendstream';
+  });
+  let out = '%PDF-1.4\n';
+  const offs = [];
+  for(let i = 1; i < objs.length; i++){ offs[i] = out.length; out += i + ' 0 obj\n' + objs[i] + '\nendobj\n'; }
+  const xref = out.length;
+  out += 'xref\n0 ' + objs.length + '\n0000000000 65535 f \n';
+  for(let i = 1; i < objs.length; i++) out += String(offs[i]).padStart(10, '0') + ' 00000 n \n';
+  out += 'trailer\n<< /Size ' + objs.length + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF';
+  const bytes = new Uint8Array(out.length);
+  for(let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 255;
+  return new Blob([bytes], { type: 'application/pdf' });
+}
+
+function factVistaPreviaResultado(){
+  if(!factMes) factMes = factProximoPeriodo();
+  abrirVistaPreviaPDF('🧾 Facturas e impuestos — ' + factMesLabel(factMes), factBuildResultadoHtml(true), () => factPdfResultado('pdf'));
+}
+
+async function factPdfResultado(accion){
+  const btnId = accion === 'wa' ? 'btnFactPdfWA' : 'btnVistaPreviaExportar';
+  const btn = document.getElementById(btnId);
+  const txtOrig = btn ? btn.textContent : '';
+  if(btn){ btn.disabled = true; btn.textContent = '⏳ Generando PDF...'; }
+  try{
+    if(!factMes) factMes = factProximoPeriodo();
+    const blob = factPdfNativo();   // PDF carta vertical dibujado directo (sin html2pdf)
+    const nombre = ('Facturas-impuestos-' + (factMes === 'todos' ? 'acumulado' : factMes)).replace(/[^\w\-]+/g, '-') + '.pdf';
+    if(accion === 'wa'){
+      await _entregarWhatsApp([{ blob, nombre }], factTextoResultado(), '');
+    }else{
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = nombre;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      toast('PDF descargado: ' + nombre);
+    }
+  }catch(err){
+    console.error('PDF facturas:', err);
+    toast('No se pudo generar el PDF: ' + ((err && err.message) || err), 'error');
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = txtOrig; }
+  }
+}
+
+function setupFacturasEventos(){
+  const root = document.getElementById('view-facturas');
+  if(!root) return;
+  const inp = document.getElementById('factFiles');
+  inp.addEventListener('change', () => { if(inp.files && inp.files.length) factProcesarArchivos(inp.files); inp.value = ''; });
+  const modalRev = document.getElementById('modalFactRevision');
+  if(modalRev){
+    modalRev.addEventListener('change', factRevOnChange);
+    modalRev.addEventListener('input', factRevOnInput);
+    document.getElementById('btnFactRevCancelar').addEventListener('click', factRevCerrar);
+    document.getElementById('btnFactRevConfirmar').addEventListener('click', factRevConfirmar);
+  }
+  const inpC = document.getElementById('factFilesCompra');
+  inpC.addEventListener('change', () => { if(inpC.files && inpC.files.length) factProcesarCompras(inpC.files); inpC.value = ''; });
+  document.getElementById('factMes').addEventListener('change', e => { factMes = e.target.value; renderFacturas(); });
+  const bPdf = document.getElementById('btnFactPdf'); if(bPdf) bPdf.addEventListener('click', factVistaPreviaResultado);
+  const bPdfWa = document.getElementById('btnFactPdfWA'); if(bPdfWa) bPdfWa.addEventListener('click', () => factPdfResultado('wa'));
+  root.addEventListener('click', e => {
+    const t = e.target.closest('button');
+    if(!t) return;
+    if(t.dataset.factTab){ factTab = t.dataset.factTab; renderFacturas(); return; }
+    if(t.hasAttribute('data-fact-subir')){ inp.value = ''; inp.click(); return; }
+    if(t.hasAttribute('data-fact-subir-compra')){ inpC.value = ''; inpC.click(); return; }
+    if(t.hasAttribute('data-fact-add-compra')){ factAgregarCompra(); return; }
+    if(t.hasAttribute('data-fact-add-vmes')){ factAgregarVentaMes(); return; }
+    if(t.dataset.factDelCompra){ factBorrarCompra(t.dataset.factDelCompra); return; }
+    if(t.dataset.factDelVmes){ factBorrarVentaMes(t.dataset.factDelVmes); return; }
+    if(t.dataset.factDelVenta){ e.preventDefault(); factBorrarFactura(t.dataset.factDelVenta); return; }
+    if(t.dataset.factRes){ const p = t.dataset.factRes.split('|'); factResolver(p[0], parseInt(p[1], 10), p[2]); }
+  });
+  root.addEventListener('change', e => {
+    if(e.target.id === 'factDiaVence'){
+      const d = factLoad();
+      d.diaVence = Math.min(28, Math.max(1, parseInt(e.target.value, 10) || 9));
+      factSubirCfg({ diaVence: d.diaVence });
+      renderFacturas();
+      return;
+    }
+    if(e.target.id === 'factSaldoInicial'){
+      const d = factLoad();
+      d.saldoInicial = Math.max(0, parseFloat(e.target.value) || 0);
+      factSubirCfg({ saldoInicial: d.saldoInicial });
+      renderFacturas();
+      return;
+    }
+    const s = e.target.closest('select[data-fact-sel]');
+    if(!s) return;
+    const p = s.dataset.factSel.split('|');
+    factResolver(p[0], parseInt(p[1], 10), s.value);
+  });
+}
+
 const VIEW_TITLES = {
   inicio: 'Inicio',
   escaner: 'Escanear',
@@ -12970,6 +14668,7 @@ const VIEW_TITLES = {
   codigobarras: 'Añadir código de barras',
   inventario: 'Inventario',
   historial: 'Historial',
+  facturas: 'Facturas',
   config: 'Configuración'
 };
 
@@ -12985,7 +14684,7 @@ function updateInicioClock(){
 function showView(name){
   if(welcomeTimer){ clearTimeout(welcomeTimer); welcomeTimer = null; }
   currentView = name;
-  if(currentRole === 'guest' && (name === 'inventario' || name === 'compras' || name === 'finanzas' || name === 'retiros' || name === 'deudas' || name === 'gastos' || name === 'codigobarras' || name === 'topventas' || name === 'pedidos')){
+  if(currentRole === 'guest' && (name === 'inventario' || name === 'compras' || name === 'finanzas' || name === 'retiros' || name === 'deudas' || name === 'gastos' || name === 'codigobarras' || name === 'topventas' || name === 'pedidos' || name === 'facturas')){
     toast('Los invitados no tienen acceso a esa sección', 'error');
     name = 'productos';
   }
@@ -13015,6 +14714,7 @@ function showView(name){
   if(name === 'topventas') renderTopVentas();
   if(name === 'pedidos') renderPedidos();
   if(name === 'compras') renderCompras();
+  if(name === 'facturas') renderFacturas();
   if(name === 'finanzas') renderFinanzas();
   if(name === 'retiros') renderRetiros();
   if(name === 'deudas') renderDeudas();
@@ -14703,6 +16403,9 @@ function setupEventListeners(){
       showView(btn.dataset.view);
     });
   });
+
+  // Pestaña Facturas (crédito fiscal e impuestos)
+  setupFacturasEventos();
 
   // Sonido de clic al apretar cualquier botón del menú lateral.
   document.getElementById('sidebar').addEventListener('click', (e)=>{

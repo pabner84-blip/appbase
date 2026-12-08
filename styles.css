@@ -535,6 +535,7 @@ body.theme-blanco .stock-pill{background:#e9ebef;}
    (con la versión reducida: backup y sincronización). */
 body.role-guest .nav-item[data-view="inventario"],
 body.role-guest .nav-item[data-view="compras"],
+body.role-guest .nav-item[data-view="facturas"],
 body.role-guest .nav-item[data-view="finanzas"],
 body.role-guest .nav-item[data-view="retiros"],
 body.role-guest .nav-item[data-view="deudas"],
@@ -1273,3 +1274,43 @@ body.modo-manual .btn-wa-ventas, body.modo-electrico .btn-wa-ventas, body.role-g
 #vlTable tr.vl-arrastrando{position:relative; z-index:5; background:var(--surface,#fff); opacity:.92; outline:2px solid #f26522; pointer-events:none;}
 #vlTable tr.vl-drop-antes td{border-top:3px solid #f26522;}
 #vlTable tr.vl-drop-final td{border-bottom:3px solid #f26522;}
+
+
+/* ---------- FACTURAS (crédito fiscal e impuestos) ---------- */
+.fact-mes{display:flex; align-items:center; gap:8px; font-size:13px; color:var(--text-muted); font-weight:600;}
+.fact-mes .input{width:auto; min-width:170px;}
+.fact-estado{padding:12px 16px; border-radius:var(--radius); margin:0 0 16px; font-size:14px; line-height:1.55;}
+.fact-estado.ok{background:var(--success-light); border:1px solid var(--success);}
+.fact-estado.mal{background:var(--warning-light); border:1px solid var(--warning);}
+.fact-form{display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; align-items:end;}
+.fact-form label{display:flex; flex-direction:column; gap:4px; font-size:12.5px; font-weight:600; color:var(--text-muted);}
+.fact-pend{border:1px solid var(--warning);}
+.fact-pend-row{display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center; padding:10px 0; border-bottom:1px solid var(--border);}
+.fact-pend-row:last-child{border-bottom:0;}
+.fact-pend-desc{flex:1 1 260px; font-size:13.5px;}
+.fact-pend-desc small{display:block; color:var(--text-muted); margin-top:2px;}
+.fact-pend-btns{display:flex; gap:8px;}
+.fact-result .fact-total td, .fact-impuestos .fact-total td{border-top:2px solid var(--border); font-size:14px;}
+.fact-impuestos td, .fact-impuestos th{white-space:nowrap;}
+.fact-impuestos tr.fact-actual td{background:var(--warning-light);}
+.fact-prox{background:var(--surface); border-radius:var(--radius); box-shadow:var(--shadow); border-left:4px solid var(--danger); padding:14px 16px; margin-bottom:16px; line-height:1.6;}
+.fact-prox-n{font-size:16px; margin:4px 0;}
+.fact-prox-total{font-size:20px; font-weight:800;}
+.fact-prox small{color:var(--text-muted);}
+.fact-det{background:var(--surface); border-radius:var(--radius); box-shadow:var(--shadow); margin-bottom:10px; overflow:hidden;}
+.fact-det > summary{display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 16px; cursor:pointer; font-size:13.5px; flex-wrap:wrap;}
+.fact-det > summary > span:last-child{display:flex; align-items:center; gap:10px;}
+.fact-det select.input{padding:5px 8px; font-size:12.5px; min-width:130px;}
+
+/* Revisión de facturas PDF + estado de sincronización */
+.fact-nube{margin:-6px 0 14px;}
+.fact-rev-card{border:1px solid var(--border); border-radius:var(--radius); margin-bottom:12px; background:var(--surface); overflow:hidden;}
+.fact-rev-cab{display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:10px 14px; background:var(--bg); border-bottom:1px solid var(--border); font-size:13.5px;}
+.fact-rev-cab .fact-rev-cli{flex:1 1 160px; color:var(--text-muted);}
+.fact-rev-msg{padding:8px 14px; font-size:12.5px; color:var(--text-muted); border-bottom:1px solid var(--border);}
+.fact-rev-aviso{opacity:.75;}
+.fact-rev-aviso .fact-rev-cab{background:var(--warning-light);}
+tr.fact-rev-aviso td{background:var(--warning-light);}
+tr.fact-rev-pend td{background:var(--warning-light);}
+#modalFactRevision .table td, #modalFactRevision .table th{white-space:normal;}
+#modalFactRevision select.input{padding:5px 8px; font-size:12.5px; min-width:125px;}

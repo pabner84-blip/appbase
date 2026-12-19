@@ -4,7 +4,7 @@
    funcione sin internet (los datos se sincronizan cuando hay conexión).
    ========================================================================= */
 
-const CACHE = 'stockferre-v36';
+const CACHE = 'stockferre-v37';
 
 // Archivos esenciales para que la app arranque sin conexión.
 // Los CDNs (Firebase, Tesseract, lector de barras, fuentes) también se
@@ -13,7 +13,7 @@ const PRECACHE = [
   './',
   './index.html',
   './buscar.html',
-  './buscar.webmanifest',
+  './buscador.json',
   './icon-buscar-192.png',
   './icon-buscar-512.png',
   './app.js',
@@ -80,7 +80,7 @@ self.addEventListener('fetch', (event) => {
     // archivo y no la ruta exacta).
     const archivo = (url.pathname.replace(/\/+$/, '') || '/').split('/').pop();
     const esCore = esNavegacion ||
-      archivo === 'index.html' || archivo === 'buscar.html' || archivo === 'buscar.webmanifest' || archivo === 'app.js' ||
+      archivo === 'index.html' || archivo === 'buscar.html' || archivo === 'buscador.json' || archivo === 'app.js' ||
       archivo === 'styles.css' || archivo === 'firebase-config.js' ||
       archivo === 'manifest.json';
     if (esCore) {

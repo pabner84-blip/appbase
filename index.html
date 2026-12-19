@@ -676,7 +676,7 @@
             <hr style="border:0; border-top:1px solid var(--border,#2a2f38); margin:14px 0;">
             <p class="hint" style="margin:0 0 8px;"><strong>🔎 Buscador por voz:</strong> un acceso rápido aparte, con su propio icono. Lo tocas, dices la marca y el código (ej. "ingco 10023") y te muestra los productos.</p>
             <div class="toolbar" style="margin-bottom:0;">
-              <button class="btn btn-primary" id="btnInstallBuscador" type="button" onclick="location.href='buscar.html?instalar=1'">🔎 Instalar buscador</button>
+              <button class="btn btn-primary" id="btnInstallBuscador" type="button" onclick="sfInstalarBuscador()">🔎 Instalar buscador</button>
             </div>
             <p class="hint" style="margin:6px 0 0;">En celulares: menú del navegador → "Añadir a pantalla de inicio". En PC: el botón Instalar o el icono ⬇️ de la barra de direcciones de Chrome/Edge. También puedes usar "TIENDA 1 (App).bat" para abrirla en su propia ventana sin el navegador.</p>
           </div>
@@ -1672,6 +1672,16 @@ window.__LAZY_LIBS__ = (function(){
 <script defer crossorigin="anonymous" src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 <script src="firebase-config.js"></script>
 <script>if('serviceWorker' in navigator){ window.addEventListener('load', function(){ navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(function(){}); }); }</script>
+<script>
+function sfInstalarBuscador(){
+  var url = new URL('buscar.html?instalar=1', location.href).href;
+  var dentro = false;
+  try{ dentro = matchMedia('(display-mode: standalone)').matches || navigator.standalone; }catch(e){}
+  if(!dentro){ location.href = url; return; }
+  try{ navigator.clipboard.writeText(url); }catch(e){}
+  alert('Desde la app ya instalada el celular no permite instalar otra.\n\n1) Abre Chrome (el navegador normal, no esta app).\n2) Pega esta dirección en la barra (ya está copiada):\n' + url + '\n3) Toca el menú ⋮ → "Instalar app".\n\nEl icono "Buscador" quedará en tu pantalla de inicio.\n\nOtra forma: mantén presionado el icono de TIENDA 1 y arrastra el atajo "Buscador" a la pantalla.');
+}
+</script>
 <script src="app.js"></script>
 </body>
 </html>

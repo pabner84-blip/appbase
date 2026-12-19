@@ -2,10 +2,13 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<title>Buscar — TIENDA 1</title>
+<title>Buscador</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Buscador">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f26522">
-<link rel="manifest" href="buscar.webmanifest">
+<link rel="manifest" href="buscador.json">
 <link rel="apple-touch-icon" href="icon-buscar-192.png">
 <style>
   :root{ --bg:#0b0d10; --card:#161a20; --line:#262c35; --tx:#eef1f5; --mut:#8b95a3; --or:#f26522; --ye:#f5c000; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; }
@@ -39,6 +42,8 @@
   .tag{ font-size:10px; color:var(--mut); border:1px solid var(--line); border-radius:6px; padding:1px 5px; margin-left:6px; }
   .vacio{ text-align:center; color:var(--mut); padding:40px 10px; line-height:1.5; }
   .vacio .g{ font-size:44px; }
+  #inst{ display:none; margin:10px 0 0; padding:10px 12px; border:1px solid var(--or); border-radius:12px; background:#f2652214; font-size:14px; line-height:1.4; }
+  #inst button{ margin-top:8px; width:100%; padding:12px; border:0; border-radius:10px; background:var(--or); color:#fff; font-size:16px; font-weight:700; }
   a.abrir{ display:block; text-align:center; color:var(--mut); font-size:13px; padding:14px; }
 </style>
 </head>
@@ -54,6 +59,7 @@
     <button data-m="electrico">Eléctricas</button>
   </div>
   <div id="estado"></div>
+  <div id="inst"><span id="instTxt"></span><button id="instBtn" type="button" style="display:none">⬇️ Instalar buscador</button></div>
 </header>
 <main id="res"></main>
 <a class="abrir" href="./index.html">Abrir la app completa →</a>
@@ -132,15 +138,31 @@
   /* ---------- interpretación de lo dictado ---------- */
   // Marcas que el reconocimiento de voz suele escribir distinto.
   const ALIAS = { 'INCO':'INGCO','INGKO':'INGCO','INCOO':'INGCO','INKO':'INGCO','INGO':'INGCO','INGCOO':'INGCO','TRUPER':'TRUPER','TRUPPER':'TRUPER','PRETUL':'PRETUL','PRETOL':'PRETUL' };
-  // "1 0 0 2 3" / "10.023" / "10,023" / "10-023" -> "10023"
+  // Números dictados: SIEMPRE se pegan, nunca quedan separados.
+  //   "uno dos diez" -> 1210 | "doce uno cero" -> 1210 | "1 0 0 2 3" -> 10023 | "10.023" -> 10023
+  const NUM = { CERO:0,UN:1,UNO:1,UNA:1,DOS:2,TRES:3,CUATRO:4,CINCO:5,SEIS:6,SIETE:7,OCHO:8,NUEVE:9,
+    DIEZ:10,ONCE:11,DOCE:12,TRECE:13,CATORCE:14,QUINCE:15,DIECISEIS:16,DIECISIETE:17,DIECIOCHO:18,DIECINUEVE:19,
+    VEINTE:20,VEINTIUN:21,VEINTIUNO:21,VEINTIUNA:21,VEINTIDOS:22,VEINTITRES:23,VEINTICUATRO:24,VEINTICINCO:25,VEINTISEIS:26,VEINTISIETE:27,VEINTIOCHO:28,VEINTINUEVE:29,
+    TREINTA:30,CUARENTA:40,CINCUENTA:50,SESENTA:60,SETENTA:70,OCHENTA:80,NOVENTA:90,
+    CIEN:100,CIENTO:100,DOSCIENTOS:200,TRESCIENTOS:300,CUATROCIENTOS:400,QUINIENTOS:500,SEISCIENTOS:600,SETECIENTOS:700,OCHOCIENTOS:800,NOVECIENTOS:900 };
+  const RELLENO = new Set(['Y','E','CODIGO','MARCA','BUSCAR','BUSCA','PRODUCTO','NUMERO','EL','LA','DE','DEL']);
   function limpiarDictado(t){
-    let s = norm(t).replace(/(\d)[\s.,\-](?=\d)/g, '$1');
-    s = s.replace(/(\d)[\s.,\-](?=\d)/g, '$1'); // segunda pasada para grupos pegados
-    // "CERO", "UNO"... sueltos
-    const num = { CERO:'0', UNO:'1', DOS:'2', TRES:'3', CUATRO:'4', CINCO:'5', SEIS:'6', SIETE:'7', OCHO:'8', NUEVE:'9' };
-    s = s.split(/\s+/).map(w => num[w] != null ? num[w] : w).join(' ');
-    s = s.replace(/(\d)\s+(?=\d)/g, '$1');
-    return s.split(/\s+/).filter(Boolean).map(w => ALIAS[w] || w).join(' ');
+    const tk = norm(t).replace(/[“”"']/g,' ').split(/\s+/).filter(Boolean);
+    const out = [];
+    for(let i = 0; i < tk.length; i++){
+      const w = tk[i];
+      if(NUM[w] != null){
+        // "treinta y cinco" -> 35
+        if(NUM[w] >= 30 && NUM[w] <= 90 && NUM[w] % 10 === 0 && tk[i+1] === 'Y' && NUM[tk[i+2]] >= 1 && NUM[tk[i+2]] <= 9){ out.push(String(NUM[w] + NUM[tk[i+2]])); i += 2; continue; }
+        out.push(String(NUM[w])); continue;
+      }
+      if(RELLENO.has(w)) continue;
+      out.push(ALIAS[w] || w);
+    }
+    // pega TODOS los números seguidos (con espacio, punto, coma o guion en medio)
+    let s = out.join(' ');
+    for(let k = 0; k < 4; k++) s = s.replace(/(\d)[\s.,\-]+(?=\d)/g, '$1');
+    return s.replace(/\s+/g,' ').trim();
   }
   function coincide(p, tokens){
     const campos = [norm(p.nombre), norm(p.marca), norm(p.codigo), norm(p.codigoBarras)];
@@ -180,7 +202,7 @@
     const res = $('res'), est = $('estado');
     if(!cargado) await cargar();
     const { limpio, lista } = buscar(texto);
-    if(!limpio){ est.textContent=''; res.innerHTML = vacio('🎙️','Toca el micrófono y di, por ejemplo,<br><b>“ingco 10023”</b>'); return; }
+    if(!limpio){ est.textContent=''; res.innerHTML = '<div class="vacio" id="bigmic" style="cursor:pointer"><div class="g" style="font-size:84px">🎙️</div><b style="font-size:20px;color:var(--tx)">Toca para hablar</b><br>Di la marca y el código,<br>por ejemplo <b>“ingco 10023”</b></div>'; return; }
     if(!productos.length){
       est.innerHTML = '';
       res.innerHTML = vacio('📦','No hay productos guardados en este celular.<br>Abre una vez la <a href="./index.html" style="color:var(--or)">app completa</a> para que se descargue el catálogo y vuelve aquí.');
@@ -221,17 +243,23 @@
         if(r.isFinal) final += r[0].transcript + ' '; else interim += r[0].transcript;
       }
       const t = (final + interim).trim();
-      $('q').value = t;
+      $('q').value = limpiarDictado(t);
       if(t) mostrar(t);
     };
     rec.onerror = e => {
       if(e.error === 'language-not-supported' && lang !== 'es-419'){ lang = 'es-419'; return; }
       const m = { 'not-allowed':'Sin permiso de micrófono. Actívalo en los permisos del sitio.', 'service-not-allowed':'Sin permiso de micrófono.', 'network':'El dictado necesita internet.', 'no-speech':'No te escuché. Toca el micrófono otra vez.' };
       $('estado').textContent = m[e.error] || ('Error de voz: ' + e.error);
+      idleHint();
     };
-    rec.onend = () => { setMic(false); const t = $('q').value.trim(); if(t) mostrar(t); };
+    rec.onend = () => { setMic(false); const t = $('q').value.trim(); if(t) mostrar(t); else idleHint(); };
     try{ rec.start(); }catch(e){ setMic(false); }
   }
+
+  function idleHint(){ if(!$('q').value.trim()) mostrar(''); }
+  document.addEventListener('click', e => { if(e.target.closest('#bigmic')) hablar(); });
+  // Primer toque en cualquier parte de la pantalla vacía = empieza a escuchar (por si el navegador bloqueó el arranque automático)
+  document.addEventListener('pointerdown', e => { if(!escuchando && !$('q').value.trim() && !e.target.closest('input,button,a,#inst,#modos')) hablar(); });
 
   /* ---------- eventos ---------- */
   $('mic').addEventListener('click', hablar);
@@ -248,12 +276,38 @@
 
   if('serviceWorker' in navigator){ window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js', { updateViaCache:'none' }).catch(()=>{})); }
 
+  /* ---------- instalación como app ---------- */
+  let promptInstalar = null;
+  const standalone = (()=>{ try{ return matchMedia('(display-mode: standalone)').matches || navigator.standalone; }catch(e){ return false; } })();
+  const quiereInstalar = new URLSearchParams(location.search).get('instalar') === '1';
+  function pintarInstalar(){
+    const box = $('inst'), txt = $('instTxt'), btn = $('instBtn');
+    if(standalone){ box.style.display = 'none'; return; }
+    if(promptInstalar){
+      box.style.display = 'block'; btn.style.display = '';
+      txt.textContent = 'Toca el botón para guardar el buscador como app en tu celular.';
+    }else if(quiereInstalar){
+      box.style.display = 'block'; btn.style.display = 'none';
+      txt.innerHTML = 'Para instalarlo: abre el menú del navegador <b>⋮</b> y elige <b>“Instalar app”</b> o <b>“Agregar a pantalla de inicio”</b>. (En iPhone: botón Compartir → “Agregar a inicio”.) Si ya lo instalaste, búscalo en tu pantalla de inicio.';
+    }
+  }
+  window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); promptInstalar = e; pintarInstalar(); });
+  window.addEventListener('appinstalled', () => { promptInstalar = null; $('inst').style.display = 'block'; $('instBtn').style.display = 'none'; $('instTxt').textContent = '✅ Buscador instalado. Ya puedes abrirlo desde tu pantalla de inicio.'; });
+  $('instBtn').addEventListener('click', async () => {
+    if(!promptInstalar) return;
+    promptInstalar.prompt();
+    try{ await promptInstalar.userChoice; }catch(e){}
+    promptInstalar = null; pintarInstalar();
+  });
+  pintarInstalar();
+  if(quiereInstalar) setTimeout(pintarInstalar, 2500); // si el navegador tarda en ofrecer la instalación, muestra la guía
+
   // Arranque: carga el catálogo y abre el micrófono solo (si el navegador ya tiene permiso).
   const params = new URLSearchParams(location.search);
   cargar().then(() => {
     const q0 = params.get('q');
     if(q0){ $('q').value = q0; mostrar(q0); }
-    else { mostrar(''); if(params.get('voz') !== '0') setTimeout(hablar, 350); }
+    else { mostrar(''); if(params.get('voz') !== '0' && !quiereInstalar) setTimeout(hablar, 350); }
   });
 })();
 </script>

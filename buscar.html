@@ -19,6 +19,7 @@
   .row{ display:flex; gap:8px; align-items:center; }
   input[type=search]{ flex:1; min-width:0; font-size:18px; padding:12px 14px; border-radius:12px; border:1px solid var(--line); background:var(--card); color:var(--tx); outline:none; }
   input[type=search]:focus{ border-color:var(--or); }
+  #clr{ flex:none; width:40px; height:54px; border:0; background:transparent; color:var(--mut); font-size:20px; display:none; }
   #mic{ flex:none; width:54px; height:54px; border-radius:50%; border:0; background:var(--or); color:#fff; font-size:26px; cursor:pointer; box-shadow:0 2px 10px #0008; }
   #mic.on{ background:var(--bad); animation:pulso 1.1s infinite; }
   @keyframes pulso{ 50%{ transform:scale(1.08); } }
@@ -69,6 +70,7 @@
 <header>
   <div class="row">
     <input id="q" type="search" placeholder="Ej: ingco 10023" autocomplete="off" autocapitalize="off" enterkeyhint="search">
+    <button id="clr" type="button" aria-label="Limpiar búsqueda">✕</button>
     <button id="mic" aria-label="Hablar">🎙️</button>
   </div>
   <div class="modos" id="modos">
@@ -215,14 +217,34 @@
     return { limpio, lista };
   }
 
+  /* ---------- recordar cómo lo dejaste ---------- */
+  const EST_KEY = 'buscador_estado_v1';
+  let detActual = null; // {id, modo} del producto abierto
+  let restaurando = true;
+  function guardarEstado(){
+    if(restaurando) return;
+    try{
+      localStorage.setItem(EST_KEY, JSON.stringify({
+        q: $('q').value, m: modoFiltro, y: Math.round(window.scrollY || 0),
+        d: detActual, ds: detActual ? Math.round($('detSheet').scrollTop || 0) : 0, t: Date.now()
+      }));
+    }catch(e){}
+  }
+  function leerEstado(){ try{ return JSON.parse(localStorage.getItem(EST_KEY) || 'null'); }catch(e){ return null; } }
+  let tScroll = null;
+  const guardarSuave = () => { clearTimeout(tScroll); tScroll = setTimeout(guardarEstado, 250); };
+  window.addEventListener('scroll', guardarSuave, { passive:true });
+  window.addEventListener('pagehide', guardarEstado);
+
   /* ---------- pantalla ---------- */
   const MAX = 40;
   let ultimaLista = [];
   async function mostrar(texto){
     const res = $('res'), est = $('estado');
+    $('clr').style.display = $('q').value.trim() ? '' : 'none';
     if(!cargado) await cargar();
     const { limpio, lista } = buscar(texto);
-    if(!limpio){ est.textContent=''; res.innerHTML = '<div class="vacio" id="bigmic" style="cursor:pointer"><div class="g" style="font-size:84px">🎙️</div><b style="font-size:20px;color:var(--tx)">Toca para hablar</b><br>Di la marca y el código,<br>por ejemplo <b>“ingco 10023”</b></div>'; return; }
+    if(!limpio){ guardarEstado(); est.textContent=''; res.innerHTML = '<div class="vacio" id="bigmic" style="cursor:pointer"><div class="g" style="font-size:84px">🎙️</div><b style="font-size:20px;color:var(--tx)">Toca para hablar</b><br>Di la marca y el código,<br>por ejemplo <b>“ingco 10023”</b></div>'; return; }
     if(!productos.length){
       est.innerHTML = '';
       res.innerHTML = vacio('📦','No hay productos guardados en este celular.<br>Abre una vez la <a href="./index.html" style="color:var(--or)">app completa</a> para que se descargue el catálogo y vuelve aquí.');
@@ -242,6 +264,7 @@
         '<div class="foot"><span class="precio">'+money(p.precioVenta)+'</span><span class="pill '+cls+'">'+txt+'</span></div>' +
         '</div></div>';
     }).join('') + (lista.length > MAX ? '<div class="vacio">Mostrando '+MAX+' de '+lista.length+'. Sé más específico.</div>' : '');
+    guardarEstado();
     sub.forEach((p,i) => { imgGet(p._modo, p.id).then(src => { const el = $('im'+i); if(src && el) el.innerHTML = '<img alt="" src="'+src.replace(/"/g,'&quot;')+'">'; }); });
   }
   /* ---------- detalle completo (igual que la vista de dueño) ---------- */
@@ -295,6 +318,8 @@
     if(elec) h += '<div class="carac"><span class="l">Características</span>' + (p.caracteristicas ? esc(p.caracteristicas) : '<span style="color:var(--mut)">Sin características</span>') + '</div>';
     $('detSheet').innerHTML = h;
     $('det').classList.add('open');
+    detActual = { id: p.id, modo: p._modo };
+    guardarEstado();
     $('detX').onclick = cerrarDetalle;
     imgsGet(p._modo, p.id).then(arr => {
       if(!arr.length || !$('detFotos')) return;
@@ -308,9 +333,11 @@
   function cerrarDetalle(fromPop){
     if(!$('det').classList.contains('open')) return;
     $('det').classList.remove('open');
+    detActual = null; guardarEstado();
     if(fromPop !== true){ try{ if(history.state && history.state.det) history.back(); }catch(e){} }
   }
   window.addEventListener('popstate', () => cerrarDetalle(true));
+  $('detSheet').addEventListener('scroll', guardarSuave, { passive:true });
   $('det').addEventListener('click', e => { if(e.target === $('det')) cerrarDetalle(); });
   $('res').addEventListener('click', e => {
     const c = e.target.closest('.card'); if(!c) return;
@@ -365,7 +392,14 @@
     document.querySelectorAll('#modos button').forEach(x => x.classList.toggle('act', x === b));
     mostrar($('q').value);
   });
-  document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible'){ cargado = false; mostrar($('q').value); } });
+  $('clr').addEventListener('click', () => { $('q').value = ''; cerrarDetalle(true); detActual = null; mostrar(''); window.scrollTo(0,0); });
+  document.addEventListener('visibilitychange', async () => {
+    if(document.visibilityState === 'hidden'){ guardarEstado(); return; }
+    if(restaurando) return;
+    const y = window.scrollY; cargado = false;
+    await mostrar($('q').value);
+    window.scrollTo(0, y);
+  });
 
   if('serviceWorker' in navigator){ window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js', { updateViaCache:'none' }).catch(()=>{})); }
 
@@ -397,10 +431,24 @@
 
   // Arranque: carga el catálogo y abre el micrófono solo (si el navegador ya tiene permiso).
   const params = new URLSearchParams(location.search);
-  cargar().then(() => {
+  cargar().then(async () => {
     const q0 = params.get('q');
-    if(q0){ $('q').value = q0; mostrar(q0); }
-    else { mostrar(''); if(params.get('voz') !== '0' && !quiereInstalar) setTimeout(hablar, 350); }
+    const est = leerEstado();
+    if(q0){ $('q').value = q0; await mostrar(q0); }
+    else if(est && est.q && est.q.trim()){
+      // Vuelve exactamente como lo dejaste: búsqueda, filtro, posición y producto abierto.
+      $('q').value = est.q;
+      modoFiltro = est.m || 'todo';
+      document.querySelectorAll('#modos button').forEach(x => x.classList.toggle('act', x.dataset.m === modoFiltro));
+      await mostrar(est.q);
+      window.scrollTo(0, est.y || 0);
+      if(est.d){
+        const p = productos.find(x => x.id === est.d.id && x._modo === est.d.modo);
+        if(p){ await abrirDetalle(p); $('detSheet').scrollTop = est.ds || 0; }
+      }
+    }
+    else { await mostrar(''); if(params.get('voz') !== '0' && !quiereInstalar) setTimeout(hablar, 350); }
+    restaurando = false; guardarEstado();
   });
 })();
 </script>
